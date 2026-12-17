@@ -1,10 +1,12 @@
 ---
-title: Volatility Quantile Analyzer
+title: Universal Stock Analyzer
 emoji: 📈
 colorFrom: blue
 colorTo: indigo
 sdk: static
+app_file: index.html
 pinned: false
+short_description: Global ticker range forecasts with provider-aware history and quote routing
 ---
 
 # Volatility Quantile Analyzer
