@@ -13,7 +13,7 @@
     lastMessageKind: "", lastMessageVenue: "", liveClockTimer: null, streamStartedAt: 0,
     bid: null, ask: null, liveVolume: 0, liveVolumeBucket: null, liveVolumeCurrency: "",
     quotes: Object.fromEntries([...ALLOWED].map(symbol => [symbol, { price: null, bid: null, ask: null, spread: null, lastAt: 0, kind: "", venue: "", volume: 0, volumeBucket: null }])),
-    stopped: false, historySync: null, strategyTimer: null, livePlanStates: {}, developingPlans: {},
+    stopped: false, historySync: null, strategyTimer: null, livePlanStates: {}, developingPlans: {}, developingDirty: false, staleEvaluationAt: 0, sessionLevelsSignature: "",
     strategyStats: Object.fromEntries(MODES.map(mode => [mode, { evaluations: 0, priceChecks: 0, lastEvaluationAt: 0, lastPriceAt: 0 }]))
   };
   const fmt = (v, digits = 4) => Number.isFinite(v) ? v.toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits }) : "-";
@@ -90,6 +90,7 @@
   }
   function updateQuoteLine(price) {
     if (!state.candles || !Number.isFinite(price)) return;
+    if (state.quoteLine?.applyOptions) { state.quoteLine.applyOptions({ price }); return; }
     if (state.quoteLine) state.candles.removePriceLine(state.quoteLine);
     state.quoteLine = state.candles.createPriceLine({ price, color: "#ffc45c", lineWidth: 2, lineStyle: 2, axisLabelVisible: true, title: "LIVE MID" });
   }
@@ -371,13 +372,6 @@
       const stats = state.strategyStats[mode]; stats.evaluations++; stats.lastEvaluationAt = Date.now();
       const previous = state.plans[mode], next = evaluateMode(mode, bars, symbol);
       state.plans[mode] = next;
-      const liveBars = state.bars[symbol] || [], currentBar = liveBars.at(-1);
-      let developing = null;
-      if (currentBar && currentBar.time + 900 > Date.now() / 1000 && !["DATA CHECK", "STALE", "CONNECTING", "WAITING FOR TRADE"].includes(next.state)) {
-        const candidate = mode === "ORB" ? orbSetup(liveBars, symbol) : findPattern(mode, liveBars, symbol);
-        if (candidate?.id && candidate.id !== next.id) developing = candidate;
-      }
-      state.developingPlans[mode] = developing;
       if (!next.id) delete state.livePlanStates[mode];
       else if (state.livePlanStates[mode]?.id !== next.id) state.livePlanStates[mode] = { id: next.id, state: next.state };
       else if (next.state !== "PENDING ENTRY" && next.state !== previous?.state) state.livePlanStates[mode].state = next.state;
@@ -387,6 +381,23 @@
     }
     renderMonitor();
     renderSessionLevels(bars);
+  }
+  function calculateDevelopingAll() {
+    const symbol = state.ticker, liveBars = state.bars[symbol] || [], currentBar = liveBars.at(-1);
+    state.developingDirty = false;
+    for (const mode of MODES) {
+      const next = state.plans[mode];
+      let developing = null;
+      if (currentBar && currentBar.time + 900 > Date.now() / 1000 && !["DATA CHECK", "STALE", "CONNECTING", "WAITING FOR TRADE"].includes(next?.state)) {
+        const candidate = mode === "ORB" ? orbSetup(liveBars, symbol) : findPattern(mode, liveBars, symbol);
+        if (candidate?.id && candidate.id !== next?.id) developing = candidate;
+      }
+      state.developingPlans[mode] = developing;
+      const stats = state.strategyStats[mode]; stats.evaluations++; stats.lastEvaluationAt = Date.now();
+      const el = $(`signalDeveloping-${mode}`);
+      if (el) el.textContent = developing?.id ? `${developing.side} SETUP DEVELOPING | CONFIRMATION PENDING` : "NO DEVELOPING SETUP";
+      updateStrategyHeartbeat(mode);
+    }
   }
   function updateLiveStrategyMonitor(symbol, price) {
     if (symbol !== state.ticker || !Number.isFinite(price)) return;
@@ -445,6 +456,9 @@
   }
   function renderSessionLevels(bars) {
     const root = $("sessionLevels"); if (!root) return;
+    const latest = bars.at(-1), signature = `${state.ticker}|${latest?.time || 0}|${bars.length}`;
+    if (signature === state.sessionLevelsSignature) return;
+    state.sessionLevelsSignature = signature;
     const map = dayLiquidity(bars);
     root.textContent = [...map.levels, ...(map.prev?.bars?.length ? [{name:"PDL/PDH",price:`${fmt(Math.min(...map.prev.bars.map(b=>b.low)))} / ${fmt(Math.max(...map.prev.bars.map(b=>b.high)))}`} ] : [])].map(x=>`${x.name} ${typeof x.price === "number" ? fmt(x.price) : x.price}`).join(" | ") || "Session levels build as data arrives.";
   }
@@ -474,10 +488,11 @@
     else return;
     while(bars.length>1500)bars.shift();
     if(symbol===state.ticker&&state.candles){try{state.candles.update(last);}catch{state.candles.setData(bars);}}
+    if(symbol===state.ticker&&m.kind==="trade")state.developingDirty=true;
   }
   async function syncHistory() {
     if(state.historySync||!state.api)return state.historySync;
-    state.historySync=(async()=>{try{const r=await fetch(`${state.api}/api/v1/history`,{cache:"no-store"});const data=await r.json();if(!r.ok)throw Error(data.detail||`History HTTP ${r.status}`);for(const s of ALLOWED)mergeBars(s,data.symbols?.[s]);state.metadata=data.metadata||state.metadata;state.dataGap=false;calculateAll();}catch(e){setSocket("HISTORY RECOVERY FAILED","bad");}finally{state.historySync=null;}})();
+    state.historySync=(async()=>{try{const r=await fetch(`${state.api}/api/v1/history`,{cache:"no-store"});const data=await r.json();if(!r.ok)throw Error(data.detail||`History HTTP ${r.status}`);for(const s of ALLOWED)mergeBars(s,data.symbols?.[s]);state.metadata=data.metadata||state.metadata;state.dataGap=false;state.developingDirty=true;calculateAll();}catch(e){setSocket("HISTORY RECOVERY FAILED","bad");}finally{state.historySync=null;}})();
     return state.historySync;
   }
   function connect() {
@@ -505,7 +520,7 @@
         const q=state.quotes[symbol], bucket=Math.floor(Number(m.time)/900);
         if(q){q.lastAt=Date.now();q.kind="TRADE";q.venue=m.exchange||"VENUE";if(q.volumeBucket!==bucket){q.volumeBucket=bucket;q.volume=0;}q.volume+=Number(m.volume)||0;if(!Number.isFinite(q.bid)||!Number.isFinite(q.ask))q.price=Number(m.price);}
         if(symbol===state.ticker){
-          state.lastTickAt=Date.now();state.currentPrice=Number(m.price);state.lastMessageKind="TRADE";state.lastMessageVenue=m.exchange||"VENUE";state.liveVolumeCurrency=symbol==="XAGX-USD"?"XAGX":"XAUT";
+          state.lastTickAt=Date.now();state.staleEvaluationAt=0;state.currentPrice=Number(m.price);state.lastMessageKind="TRADE";state.lastMessageVenue=m.exchange||"VENUE";state.liveVolumeCurrency=symbol==="XAGX-USD"?"XAGX":"XAUT";
           if(state.liveVolumeBucket!==bucket){state.liveVolumeBucket=bucket;state.liveVolume=0;}state.liveVolume+=Number(m.volume)||0;
           if((!Number.isFinite(state.bid)||!Number.isFinite(state.ask))&&state.candles)updateQuoteLine(Number(m.price));
           updateLiveStrategyMonitor(symbol,Number(m.price));
@@ -524,14 +539,14 @@
     if (!ticker || button?.disabled) return;
     if (button) { button.disabled = true; button.textContent = "LOADING SHARED FEED..."; }
     state.stopped=true;const old=state.socket;state.socket=null;if(old)old.close();clearInterval(state.ping);state.connected=false;state.stopped=false;
-    state.ticker=ticker.toUpperCase();state.mode=null;state.bars={};state.plans={};state.livePlanStates={};state.developingPlans={};state.strategyStats=Object.fromEntries(MODES.map(mode=>[mode,{evaluations:0,priceChecks:0,lastEvaluationAt:0,lastPriceAt:0}]));state.sources={};state.lastTickAt=0;state.lastQuoteAt=0;state.lastMarketMessageAt=0;state.socketOpenedAt=0;state.spread=null;state.bid=null;state.ask=null;state.liveVolume=0;state.liveVolumeBucket=null;state.liveVolumeCurrency=state.ticker==="XAGX-USD"?"XAGX":"XAUT";state.streamStartedAt=0;state.lastMessageKind="";state.lastMessageVenue="";state.dataGap=false;state.hasInitialLive=false;renderQuoteBoard();refreshLiveClock();
+    state.ticker=ticker.toUpperCase();state.mode=null;state.bars={};state.plans={};state.livePlanStates={};state.developingPlans={};state.developingDirty=false;state.staleEvaluationAt=0;state.sessionLevelsSignature="";state.strategyStats=Object.fromEntries(MODES.map(mode=>[mode,{evaluations:0,priceChecks:0,lastEvaluationAt:0,lastPriceAt:0}]));state.sources={};state.lastTickAt=0;state.lastQuoteAt=0;state.lastMarketMessageAt=0;state.socketOpenedAt=0;state.spread=null;state.bid=null;state.ask=null;state.liveVolume=0;state.liveVolumeBucket=null;state.liveVolumeCurrency=state.ticker==="XAGX-USD"?"XAGX":"XAUT";state.streamStartedAt=0;state.lastMessageKind="";state.lastMessageVenue="";state.dataGap=false;state.hasInitialLive=false;renderQuoteBoard();refreshLiveClock();
     if($("chartInstrument"))$("chartInstrument").textContent=state.ticker;
     if($("strategyAssetLabel"))$("strategyAssetLabel").textContent=`${state.ticker} / FOUR MODELS`;
     if(state.quoteLine&&state.candles){state.candles.removePriceLine(state.quoteLine);state.quoteLine=null;}
     if(state.staleTimer)clearInterval(state.staleTimer);if(state.liveClockTimer)clearInterval(state.liveClockTimer);if(state.strategyTimer)clearInterval(state.strategyTimer);
     state.liveClockTimer=setInterval(refreshLiveClock,1000);
-    state.strategyTimer=setInterval(()=>{if(state.connected&&ALLOWED.has(state.ticker))calculateAll();updateAllHeartbeats();},5000);
-    state.staleTimer=setInterval(()=>{if(!state.connected)return;const last=state.lastMarketMessageAt||state.socketOpenedAt;if(last&&Date.now()-last>30000)setSocket("NO MARKET UPDATES","bad");else if(state.lastTickAt&&Date.now()-state.lastTickAt>180000)calculateAll();else restoreSocketLabel();},10000);
+    state.strategyTimer=setInterval(()=>{if(state.connected&&ALLOWED.has(state.ticker)&&state.developingDirty)calculateDevelopingAll();updateAllHeartbeats();},5000);
+    state.staleTimer=setInterval(()=>{if(!state.connected)return;const last=state.lastMarketMessageAt||state.socketOpenedAt;if(last&&Date.now()-last>30000)setSocket("NO MARKET UPDATES","bad");else if(state.lastTickAt&&Date.now()-state.lastTickAt>180000&&Date.now()-state.staleEvaluationAt>60000){state.staleEvaluationAt=Date.now();calculateAll();}else restoreSocketLabel();},10000);
     initChart();
     if(!ALLOWED.has(state.ticker)){if(state.candles)state.candles.setData([]);for(const mode of MODES)renderSignal(mode,{state:"SYMBOL REQUIRED",wait:"Choose XAUT-USD or XAGX-USD for strategy calculations."});if(button){button.disabled=false;button.textContent="SCAN ALL 4 STRATEGIES";}return;}
     const param=new URLSearchParams(location.search).get("api"),hf=window.huggingface?.variables?.ANALYZER_API_URL;
