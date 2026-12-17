@@ -10,7 +10,8 @@
     ticker: null, mode: null, sources: {}, connected: false, ping: null, staleTimer: null,
     lastBucket: 0, lastPrice: null, lastTickAt: 0, lastQuoteAt: 0, hasInitialLive: false,
     spread: null, priceLines: [], quoteLine: null, plans: {}, journal: loadJournal(), reconnect: 0,
-    lastMessageKind: "", lastMessageVenue: "", liveClockTimer: null,
+    lastMessageKind: "", lastMessageVenue: "", liveClockTimer: null, streamStartedAt: 0,
+    bid: null, ask: null, liveVolume: 0, liveVolumeBucket: null, liveVolumeCurrency: "",
     stopped: false, historySync: null
   };
   const fmt = (v, digits = 4) => Number.isFinite(v) ? v.toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits }) : "-";
@@ -51,6 +52,17 @@
     if (age < 60) return `UPDATED ${age}s AGO`;
     if (age < 180) return `QUIET ${age}s`;
     return `STALE ${Math.floor(age / 60)}m`;
+  }
+  function formatMarketPrice(value) {
+    const n = Number(value), digits = Math.abs(n) < 10 ? 4 : Math.abs(n) < 100 ? 3 : 2;
+    return Number.isFinite(n) ? n.toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits }) : "-";
+  }
+  function renderQuoteStrip() {
+    const bid = $("liveBid"), ask = $("liveAsk"), spread = $("liveSpread"), volume = $("liveVolume");
+    if (bid) bid.textContent = Number.isFinite(state.bid) ? formatMarketPrice(state.bid) : "Not supplied";
+    if (ask) ask.textContent = Number.isFinite(state.ask) ? formatMarketPrice(state.ask) : "Not supplied";
+    if (spread) spread.textContent = Number.isFinite(state.spread) ? formatMarketPrice(state.spread) : "Not supplied";
+    if (volume) volume.textContent = `${state.liveVolume.toLocaleString(undefined, { maximumFractionDigits: 6 })} ${state.liveVolumeCurrency}`.trim();
   }
   function refreshLiveClock() {
     const stamp = $("liveTime");
@@ -380,22 +392,28 @@
   function connect() {
     if(state.stopped||!state.api)return;
     const ws=new WebSocket(state.api.replace(/^http/,"ws")+"/ws/v1/market");state.socket=ws;
-    ws.onopen=()=>{const recovering=state.reconnect>0;state.connected=true;state.reconnect=0;setSocket("CONNECTING VENUES");clearInterval(state.ping);state.ping=setInterval(()=>{if(ws.readyState===1)ws.send(JSON.stringify({type:"ping"}));},20000);calculateAll();if(recovering)syncHistory();};
+    ws.onopen=()=>{const recovering=state.reconnect>0;state.connected=true;state.streamStartedAt=Math.floor(Date.now()/1000);state.reconnect=0;setSocket("CONNECTING VENUES");clearInterval(state.ping);state.ping=setInterval(()=>{if(ws.readyState===1)ws.send(JSON.stringify({type:"ping"}));},20000);calculateAll();if(recovering)syncHistory();};
     ws.onmessage=e=>{
       let m;try{m=JSON.parse(e.data);}catch{return;}
       if(m.type==="ready"){state.sources={};setSocket("CONNECTING VENUES");return;}
       if(m.type==="source"){updateSources(m.source,m.status);if(Object.values(state.sources).filter(x=>x==="connected").length===2&&state.dataGap)syncHistory();return;}
       if(m.type==="quote"){
-        if(m.symbol===state.ticker){state.lastQuoteAt=Date.now();state.lastPrice=m.price;state.lastMessageKind="BBO MID";state.lastMessageVenue=m.exchange||"KRAKEN";state.spread=Number.isFinite(m.spread)?m.spread:null;restoreSocketLabel();$("livePrice").textContent=`${m.symbol} - ${fmt(m.price)} ${m.currency}`;updateQuoteLine(Number(m.price));refreshLiveClock();}
+        if(m.symbol===state.ticker){state.lastQuoteAt=Date.now();state.lastPrice=Number(m.price);state.lastMessageKind="BBO MID";state.lastMessageVenue=m.exchange||"KRAKEN";state.bid=m.bid==null?null:Number(m.bid);state.ask=m.ask==null?null:Number(m.ask);state.spread=Number.isFinite(m.spread)?Number(m.spread):null;restoreSocketLabel();$("livePrice").textContent=`${m.symbol} ${formatMarketPrice(m.price)} ${m.currency||""}`.trim();updateQuoteLine(Number(m.price));renderQuoteStrip();refreshLiveClock();}
         return;
       }
       if(m.type!=="tick")return;
       const symbol=String(m.symbol||"").toUpperCase();
       if(!ALLOWED.has(symbol)||!Number.isFinite(Number(m.price))||!Number.isFinite(Number(m.time)))return;
-      if(m.kind==="trade"&&symbol===state.ticker){state.lastTickAt=Date.now();state.currentPrice=Number(m.price);state.lastMessageKind="TRADE";state.lastMessageVenue=m.exchange||"VENUE";restoreSocketLabel();}
+      if(m.kind==="trade"&&state.streamStartedAt&&Number(m.time)<state.streamStartedAt)return;
+      if(m.kind==="trade"&&symbol===state.ticker){
+        state.lastTickAt=Date.now();state.currentPrice=Number(m.price);state.lastMessageKind="TRADE";state.lastMessageVenue=m.exchange||"VENUE";state.liveVolumeCurrency=symbol==="XAGX-USD"?"XAGX":"XAUT";
+        const bucket=Math.floor(Number(m.time)/900);if(state.liveVolumeBucket!==bucket){state.liveVolumeBucket=bucket;state.liveVolume=0;}state.liveVolume+=Number(m.volume)||0;
+        if(!Number.isFinite(state.bid)||!Number.isFinite(state.ask))$("livePrice").textContent=`${symbol} ${formatMarketPrice(m.price)} ${m.currency||""}`.trim();
+        renderQuoteStrip();restoreSocketLabel();
+      }
       if(m.spread!=null&&symbol===state.ticker)state.spread=Number(m.spread);
       upsertCandle({...m,symbol,price:Number(m.price),volume:Number(m.volume)||0});
-      if(symbol===state.ticker){$("livePrice").textContent=`${symbol} - ${fmt(m.price)} ${m.currency||"USDT"}`;refreshLiveClock();const bucket=Math.floor(m.time/900);if(m.kind==="trade"&&(!state.hasInitialLive||bucket>state.lastBucket)){state.hasInitialLive=true;state.lastBucket=bucket;calculateAll(true);}}
+      if(symbol===state.ticker){refreshLiveClock();const bucket=Math.floor(m.time/900);if(m.kind==="trade"&&(!state.hasInitialLive||bucket>state.lastBucket)){state.hasInitialLive=true;state.lastBucket=bucket;calculateAll(true);}}
     };
     ws.onclose=()=>{if(ws!==state.socket)return;clearInterval(state.ping);state.connected=false;state.lastTickAt=0;state.hasInitialLive=false;setSocket("RECONNECTING","bad");calculateAll();if(!state.stopped){const delay=Math.min(30000,1500*2**state.reconnect++);setTimeout(()=>{if(!state.stopped)connect();},delay);}};
     ws.onerror=()=>setSocket("CONNECTION ERROR","bad");
@@ -408,7 +426,7 @@
     $("signalTitle").textContent = "Fetching live strategy history";
     $("signalNote").textContent = "The live strategy scan runs separately from the universal ticker forecast.";
     state.stopped=true;const old=state.socket;state.socket=null;if(old)old.close();clearInterval(state.ping);state.connected=false;state.stopped=false;
-    state.ticker=ticker.toUpperCase();state.mode=mode;state.bars={};state.plans={};state.sources={};state.lastTickAt=0;state.lastQuoteAt=0;state.spread=null;state.lastMessageKind="";state.lastMessageVenue="";state.dataGap=false;state.hasInitialLive=false;
+    state.ticker=ticker.toUpperCase();state.mode=mode;state.bars={};state.plans={};state.sources={};state.lastTickAt=0;state.lastQuoteAt=0;state.spread=null;state.bid=null;state.ask=null;state.liveVolume=0;state.liveVolumeBucket=null;state.liveVolumeCurrency=state.ticker==="XAGX-USD"?"XAGX":"XAUT";state.streamStartedAt=0;state.lastMessageKind="";state.lastMessageVenue="";state.dataGap=false;state.hasInitialLive=false;$("livePrice").textContent="WAITING FOR PRICE";renderQuoteStrip();refreshLiveClock();
     if(state.quoteLine&&state.candles){state.candles.removePriceLine(state.quoteLine);state.quoteLine=null;}
     if(state.staleTimer)clearInterval(state.staleTimer);if(state.liveClockTimer)clearInterval(state.liveClockTimer);
     state.liveClockTimer=setInterval(refreshLiveClock,1000);

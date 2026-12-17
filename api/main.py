@@ -176,7 +176,7 @@ async def market_stream(browser: WebSocket):
         async with send_lock:
             await browser.send_json(payload)
 
-    async def relay(symbol: str, price: Any, timestamp: Any, volume: Any, venue_name: str, currency: str, spread: Any = None, kind: str = "trade"):
+    async def relay(symbol: str, price: Any, timestamp: Any, volume: Any, venue_name: str, currency: str, spread: Any = None, kind: str = "trade", bid: Any = None, ask: Any = None):
         try:
             value = float(price)
             stamp = int(timestamp)
@@ -193,7 +193,16 @@ async def market_stream(browser: WebSocket):
                 spread_value = None
         except (TypeError, ValueError):
             spread_value = None
-        await send({"type": "quote" if kind == "quote" else "tick", "kind": kind, "symbol": symbol, "price": value, "time": stamp, "received_at": int(time.time()), "currency": currency, "exchange": venue_name, "volume": qty if kind == "trade" else 0, "spread": spread_value, "spread_source": "websocket bid/ask" if spread_value is not None else None})
+        try:
+            bid_value = float(bid) if bid is not None else None
+            ask_value = float(ask) if ask is not None else None
+            if bid_value is not None and (not math.isfinite(bid_value) or bid_value <= 0):
+                bid_value = None
+            if ask_value is not None and (not math.isfinite(ask_value) or ask_value <= 0):
+                ask_value = None
+        except (TypeError, ValueError):
+            bid_value, ask_value = None, None
+        await send({"type": "quote" if kind == "quote" else "tick", "kind": kind, "symbol": symbol, "price": value, "time": stamp, "received_at": int(time.time()), "currency": currency, "exchange": venue_name, "volume": qty if kind == "trade" else 0, "bid": bid_value, "ask": ask_value, "spread": spread_value, "spread_source": "websocket bid/ask" if spread_value is not None else None})
 
     async def kraken_stream():
         uri = "wss://ws.kraken.com/v2"
@@ -223,7 +232,7 @@ async def market_stream(browser: WebSocket):
                                 bid, ask = item.get("bid"), item.get("ask")
                                 spread = float(ask) - float(bid) if bid is not None and ask is not None else None
                                 price = ((float(bid) + float(ask)) / 2) if bid is not None and ask is not None else item.get("last")
-                                await relay("XAUT-USD", price, stamp, 0, "Kraken Spot", "USD", spread, "quote")
+                                await relay("XAUT-USD", price, stamp, 0, "Kraken Spot", "USD", spread, "quote", bid, ask)
                             elif channel == "trade":
                                 await relay("XAUT-USD", item.get("price"), stamp, item.get("qty"), "Kraken Spot", "USD", None, "trade")
             except asyncio.CancelledError:
