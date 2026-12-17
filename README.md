@@ -19,7 +19,7 @@ Browser based research terminal with three daily range models, live XAUT/XAGX st
 2. **ATR quantile** - Wilder ATR(14), calibrated against historical session range ratios.
 3. **GARCH(1,1)** - conditional close-return volatility calibrated against observed high-low ranges.
 
-Daily history uses Yahoo Finance Chart through the browser relay and is cached in memory for 15 minutes. The universal daily ticker is independent from the live asset selector. Forecast bands are asymmetric, using close-to-high upside and close-to-low downside quantiles. The quantile booster uses pinball-loss split scoring and chronological holdout metrics.
+Daily history uses Yahoo Finance Chart through the browser relay and is cached in memory for 15 minutes. The universal daily ticker is independent from the live asset selector. Forecast bands are asymmetric, using close-to-high upside and close-to-low downside quantiles. The quantile booster uses quantile gradient boosting and chronological holdout metrics.
 
 ## Live strategy terminal
 

@@ -5,10 +5,12 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 import time
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import quote
 
 import requests
 import websockets
@@ -110,6 +112,54 @@ def health():
 def history():
     """Return one cached, venue-matched 15-minute snapshot for both assets."""
     return _history_payload()
+
+
+@app.get("/api/v1/daily/{ticker}")
+def daily_history(ticker: str, range: str = "5y"):
+    """Fetch Yahoo daily chart data server-side for the CORS-restricted static client."""
+    symbol = ticker.strip().upper()
+    if not re.fullmatch(r"[A-Z0-9^=._-]{1,32}", symbol):
+        raise HTTPException(status_code=400, detail="Ticker contains unsupported characters.")
+    if range not in {"1y", "2y", "5y", "10y", "max"}:
+        raise HTTPException(status_code=400, detail="History range must be 1y, 2y, 5y, 10y, or max.")
+    chart_url = f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(symbol, safe='')}?interval=1d&range={range}&events=div%2Csplits&includeAdjustedClose=true"
+    errors: list[str] = []
+    urls = (
+        ("Yahoo Finance", chart_url),
+        ("Yahoo Finance via server relay", f"https://r.jina.ai/{chart_url}"),
+    )
+    for provider, url in urls:
+        try:
+            response = requests.get(
+                url,
+                headers={"User-Agent": "Mozilla/5.0 AnalyzerResearch/1.0", "Accept": "application/json,text/plain,*/*"},
+                timeout=22,
+            )
+            if response.status_code == 429:
+                errors.append(f"{provider} rate limited the request.")
+                continue
+            response.raise_for_status()
+            if provider == "Yahoo Finance":
+                payload = response.json()
+            else:
+                body = response.text
+                start = body.find("{")
+                if start < 0:
+                    raise ValueError("Relay response did not contain chart JSON.")
+                payload, _ = json.JSONDecoder().raw_decode(body[start:])
+            chart = payload.get("chart", {})
+            if chart.get("error"):
+                errors.append(str(chart["error"].get("description") or "Yahoo chart error."))
+                continue
+            result = chart.get("result") or []
+            if not result or not result[0].get("timestamp"):
+                errors.append("No daily bars were returned for this ticker and range.")
+                continue
+            payload["_data_provider"] = provider
+            return payload
+        except (requests.RequestException, ValueError, json.JSONDecodeError) as exc:
+            errors.append(f"{provider}: {exc}")
+    raise HTTPException(status_code=502, detail="Daily history could not be loaded. " + " ".join(errors[-2:]))
 
 
 @app.websocket("/ws/v1/market")
