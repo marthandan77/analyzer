@@ -7,13 +7,13 @@
   const $ = (id) => document.getElementById(id);
   const state = {
     api: null, chart: null, candles: null, bars: {}, metadata: {}, socket: null,
-    ticker: null, mode: null, sources: {}, connected: false, ping: null, staleTimer: null, socketOpenedAt: 0, lastMarketMessageAt: 0,
-    lastBucket: 0, lastPrice: null, lastTickAt: 0, lastQuoteAt: 0, hasInitialLive: false,
+    ticker: null, mode: null, sources: {}, connected: false, ping: null, socketOpenedAt: 0, lastMarketMessageAt: 0,
+    lastPrice: null, lastTickAt: 0, lastQuoteAt: 0,
     spread: null, priceLines: [], quoteLine: null, plans: {}, journal: loadJournal(), reconnect: 0,
     lastMessageKind: "", lastMessageVenue: "", liveClockTimer: null, streamStartedAt: 0,
     bid: null, ask: null, liveVolume: 0, liveVolumeBucket: null, liveVolumeCurrency: "",
     quotes: Object.fromEntries([...ALLOWED].map(symbol => [symbol, { price: null, bid: null, ask: null, spread: null, lastAt: 0, kind: "", venue: "", volume: 0, volumeBucket: null }])),
-    stopped: false, historySync: null, strategyTimer: null, livePlanStates: {}, developingPlans: {}, developingDirty: false, staleEvaluationAt: 0, sessionLevelsSignature: "",
+    stopped: false, historySync: null, scanPending: false, livePlanStates: {}, developingPlans: {}, sessionLevelsSignature: "",
     strategyStats: Object.fromEntries(MODES.map(mode => [mode, { evaluations: 0, priceChecks: 0, lastEvaluationAt: 0, lastPriceAt: 0 }]))
   };
   const fmt = (v, digits = 4) => Number.isFinite(v) ? v.toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits }) : "-";
@@ -359,8 +359,9 @@
     const integrity = barIntegrity(bars, symbol);
     if (!state.connected) return { state: "CONNECTING", wait: "Connecting to the selected asset feed." };
     if (!integrity.ok) return { state: "DATA CHECK", wait: integrity.reason };
-    if (!state.lastTickAt) return { state: "WAITING FOR TRADE", wait: "History loaded. Waiting for the first live exchange trade before evaluating this strategy." };
-    if (Date.now() - state.lastTickAt > 180000) return { state: "STALE", wait: "No recent exchange price. Signals are suppressed until the feed is current." };
+    const lastLivePriceAt = Math.max(state.lastTickAt || 0, state.lastQuoteAt || 0);
+    if (!lastLivePriceAt) return { state: "WAITING FOR PRICE", wait: "History loaded. Waiting for a live exchange price before evaluating this strategy." };
+    if (Date.now() - lastLivePriceAt > 180000) return { state: "STALE", wait: "No recent exchange price. Signals are suppressed until the feed is current." };
     const candidate = mode === "ORB" ? orbSetup(bars, symbol) : findPattern(mode, bars, symbol);
     if (!candidate?.id) return { state: candidate?.wait?.includes("filtered") ? "FILTERED" : "WAITING", wait: candidate?.wait || "No setup." };
     return lifecycle(candidate, bars);
@@ -384,7 +385,6 @@
   }
   function calculateDevelopingAll() {
     const symbol = state.ticker, liveBars = state.bars[symbol] || [], currentBar = liveBars.at(-1);
-    state.developingDirty = false;
     for (const mode of MODES) {
       const next = state.plans[mode];
       let developing = null;
@@ -398,6 +398,12 @@
       if (el) el.textContent = developing?.id ? `${developing.side} SETUP DEVELOPING | CONFIRMATION PENDING` : "NO DEVELOPING SETUP";
       updateStrategyHeartbeat(mode);
     }
+  }
+  function runPendingScan() {
+    if (!state.scanPending || !state.connected || !state.bars[state.ticker]?.length) return;
+    state.scanPending = false;
+    calculateAll(true);
+    calculateDevelopingAll();
   }
   function updateLiveStrategyMonitor(symbol, price) {
     if (symbol !== state.ticker || !Number.isFinite(price)) return;
@@ -443,7 +449,6 @@
     const ago = stamp => stamp ? `${Math.max(0, Math.floor((Date.now() - stamp) / 1000))}s ago` : "waiting";
     el.textContent = `CALC ${stats.evaluations} | LAST EVAL ${ago(stats.lastEvaluationAt)} | PRICE CHECKS ${stats.priceChecks} | LAST PRICE ${ago(stats.lastPriceAt)}`;
   }
-  function updateAllHeartbeats() { for (const mode of MODES) updateStrategyHeartbeat(mode); }
   function renderMonitor() {
     const body = $("strategyMonitorBody"); if (!body) return;
     body.replaceChildren();
@@ -488,17 +493,16 @@
     else return;
     while(bars.length>1500)bars.shift();
     if(symbol===state.ticker&&state.candles){try{state.candles.update(last);}catch{state.candles.setData(bars);}}
-    if(symbol===state.ticker&&m.kind==="trade")state.developingDirty=true;
   }
   async function syncHistory() {
     if(state.historySync||!state.api)return state.historySync;
-    state.historySync=(async()=>{try{const r=await fetch(`${state.api}/api/v1/history`,{cache:"no-store"});const data=await r.json();if(!r.ok)throw Error(data.detail||`History HTTP ${r.status}`);for(const s of ALLOWED)mergeBars(s,data.symbols?.[s]);state.metadata=data.metadata||state.metadata;state.dataGap=false;state.developingDirty=true;calculateAll();}catch(e){setSocket("HISTORY RECOVERY FAILED","bad");}finally{state.historySync=null;}})();
+    state.historySync=(async()=>{try{const r=await fetch(`${state.api}/api/v1/history`,{cache:"no-store"});const data=await r.json();if(!r.ok)throw Error(data.detail||`History HTTP ${r.status}`);for(const s of ALLOWED)mergeBars(s,data.symbols?.[s]);state.metadata=data.metadata||state.metadata;state.dataGap=false;}catch(e){setSocket("HISTORY RECOVERY FAILED","bad");}finally{state.historySync=null;}})();
     return state.historySync;
   }
   function connect() {
     if(state.stopped||!state.api)return;
     const ws=new WebSocket(state.api.replace(/^http/,"ws")+"/ws/v1/market");state.socket=ws;
-    ws.onopen=()=>{const recovering=state.reconnect>0;state.connected=true;state.socketOpenedAt=Date.now();state.lastMarketMessageAt=0;state.streamStartedAt=Math.floor(Date.now()/1000);state.reconnect=0;setSocket("CONNECTING VENUES");clearInterval(state.ping);state.ping=setInterval(()=>{if(ws.readyState===1)ws.send(JSON.stringify({type:"ping"}));},20000);calculateAll();if(recovering)syncHistory();};
+    ws.onopen=()=>{const recovering=state.reconnect>0;state.connected=true;state.socketOpenedAt=Date.now();state.lastMarketMessageAt=0;state.streamStartedAt=Math.floor(Date.now()/1000);state.reconnect=0;setSocket("CONNECTING VENUES");clearInterval(state.ping);state.ping=setInterval(()=>{if(ws.readyState===1)ws.send(JSON.stringify({type:"ping"}));},20000);if(recovering)syncHistory();};
     ws.onmessage=e=>{
       let m;try{m=JSON.parse(e.data);}catch{return;}
       if(m.type==="ready"){state.sources={};setSocket("CONNECTING VENUES");return;}
@@ -507,7 +511,7 @@
         state.lastMarketMessageAt=Date.now();
         const symbol=String(m.symbol||"").toUpperCase(), q=state.quotes[symbol];
         if(q&&Number.isFinite(Number(m.price))){q.price=Number(m.price);q.lastAt=Date.now();q.kind=String(m.exchange||"").includes("XT")?"BOOK MID":"BBO MID";q.venue=m.exchange||"VENUE";q.bid=m.bid==null?null:Number(m.bid);q.ask=m.ask==null?null:Number(m.ask);q.spread=m.spread!=null&&Number.isFinite(Number(m.spread))?Number(m.spread):null;}
-        if(symbol===state.ticker){state.lastQuoteAt=Date.now();state.lastPrice=Number(m.price);state.lastMessageKind="BBO MID";state.lastMessageVenue=m.exchange||"VENUE";state.bid=m.bid==null?null:Number(m.bid);state.ask=m.ask==null?null:Number(m.ask);state.spread=Number.isFinite(m.spread)?Number(m.spread):null;updateQuoteLine(Number(m.price));updateLiveStrategyMonitor(symbol,Number(m.price));}
+        if(symbol===state.ticker){state.lastQuoteAt=Date.now();state.lastPrice=Number(m.price);state.currentPrice=Number(m.price);state.lastMessageKind="BBO MID";state.lastMessageVenue=m.exchange||"VENUE";state.bid=m.bid==null?null:Number(m.bid);state.ask=m.ask==null?null:Number(m.ask);state.spread=Number.isFinite(m.spread)?Number(m.spread):null;updateQuoteLine(Number(m.price));updateLiveStrategyMonitor(symbol,Number(m.price));runPendingScan();}
         restoreSocketLabel();renderQuoteBoard();
         return;
       }
@@ -520,7 +524,7 @@
         const q=state.quotes[symbol], bucket=Math.floor(Number(m.time)/900);
         if(q){q.lastAt=Date.now();q.kind="TRADE";q.venue=m.exchange||"VENUE";if(q.volumeBucket!==bucket){q.volumeBucket=bucket;q.volume=0;}q.volume+=Number(m.volume)||0;if(!Number.isFinite(q.bid)||!Number.isFinite(q.ask))q.price=Number(m.price);}
         if(symbol===state.ticker){
-          state.lastTickAt=Date.now();state.staleEvaluationAt=0;state.currentPrice=Number(m.price);state.lastMessageKind="TRADE";state.lastMessageVenue=m.exchange||"VENUE";state.liveVolumeCurrency=symbol==="XAGX-USD"?"XAGX":"XAUT";
+          state.lastTickAt=Date.now();state.currentPrice=Number(m.price);state.lastPrice=Number(m.price);state.lastMessageKind="TRADE";state.lastMessageVenue=m.exchange||"VENUE";state.liveVolumeCurrency=symbol==="XAGX-USD"?"XAGX":"XAUT";
           if(state.liveVolumeBucket!==bucket){state.liveVolumeBucket=bucket;state.liveVolume=0;}state.liveVolume+=Number(m.volume)||0;
           if((!Number.isFinite(state.bid)||!Number.isFinite(state.ask))&&state.candles)updateQuoteLine(Number(m.price));
           updateLiveStrategyMonitor(symbol,Number(m.price));
@@ -529,24 +533,30 @@
       }
       if(m.spread!=null&&symbol===state.ticker)state.spread=Number(m.spread);
       upsertCandle({...m,symbol,price:Number(m.price),volume:Number(m.volume)||0});
-      if(symbol===state.ticker){refreshLiveClock();const bucket=Math.floor(m.time/900);if(m.kind==="trade"&&(!state.hasInitialLive||bucket>state.lastBucket)){state.hasInitialLive=true;state.lastBucket=bucket;calculateAll(true);}}
+      if(symbol===state.ticker){refreshLiveClock();runPendingScan();}
     };
-    ws.onclose=()=>{if(ws!==state.socket)return;clearInterval(state.ping);state.connected=false;state.lastTickAt=0;state.hasInitialLive=false;setSocket("RECONNECTING","bad");calculateAll();if(!state.stopped){const delay=Math.min(30000,1500*2**state.reconnect++);setTimeout(()=>{if(!state.stopped)connect();},delay);}};
+    ws.onclose=()=>{if(ws!==state.socket)return;clearInterval(state.ping);state.connected=false;state.lastTickAt=0;state.lastQuoteAt=0;setSocket("RECONNECTING","bad");if(!state.stopped){const delay=Math.min(30000,1500*2**state.reconnect++);setTimeout(()=>{if(!state.stopped)connect();},delay);}};
     ws.onerror=()=>setSocket("CONNECTION ERROR","bad");
   }
   async function start(ticker = $("marketSymbol")?.value) {
     const button = $("scanStrategy");
     if (!ticker || button?.disabled) return;
+    ticker = ticker.toUpperCase();
+    if (state.ticker === ticker && state.connected && state.bars[ticker]?.length) {
+      if (button) { button.disabled = true; button.textContent = "SCANNING LATEST PRICE..."; }
+      calculateAll(true);
+      calculateDevelopingAll();
+      if (button) { button.disabled = false; button.textContent = "SCAN ALL 4 STRATEGIES"; }
+      return;
+    }
     if (button) { button.disabled = true; button.textContent = "LOADING SHARED FEED..."; }
     state.stopped=true;const old=state.socket;state.socket=null;if(old)old.close();clearInterval(state.ping);state.connected=false;state.stopped=false;
-    state.ticker=ticker.toUpperCase();state.mode=null;state.bars={};state.plans={};state.livePlanStates={};state.developingPlans={};state.developingDirty=false;state.staleEvaluationAt=0;state.sessionLevelsSignature="";state.strategyStats=Object.fromEntries(MODES.map(mode=>[mode,{evaluations:0,priceChecks:0,lastEvaluationAt:0,lastPriceAt:0}]));state.sources={};state.lastTickAt=0;state.lastQuoteAt=0;state.lastMarketMessageAt=0;state.socketOpenedAt=0;state.spread=null;state.bid=null;state.ask=null;state.liveVolume=0;state.liveVolumeBucket=null;state.liveVolumeCurrency=state.ticker==="XAGX-USD"?"XAGX":"XAUT";state.streamStartedAt=0;state.lastMessageKind="";state.lastMessageVenue="";state.dataGap=false;state.hasInitialLive=false;renderQuoteBoard();refreshLiveClock();
+    state.ticker=ticker;state.scanPending=true;state.mode=null;state.bars={};state.plans={};state.livePlanStates={};state.developingPlans={};state.sessionLevelsSignature="";state.strategyStats=Object.fromEntries(MODES.map(mode=>[mode,{evaluations:0,priceChecks:0,lastEvaluationAt:0,lastPriceAt:0}]));state.sources={};state.lastTickAt=0;state.lastQuoteAt=0;state.lastMarketMessageAt=0;state.socketOpenedAt=0;state.spread=null;state.bid=null;state.ask=null;state.liveVolume=0;state.liveVolumeBucket=null;state.liveVolumeCurrency=state.ticker==="XAGX-USD"?"XAGX":"XAUT";state.streamStartedAt=0;state.lastMessageKind="";state.lastMessageVenue="";state.dataGap=false;renderQuoteBoard();refreshLiveClock();
     if($("chartInstrument"))$("chartInstrument").textContent=state.ticker;
     if($("strategyAssetLabel"))$("strategyAssetLabel").textContent=`${state.ticker} / FOUR MODELS`;
     if(state.quoteLine&&state.candles){state.candles.removePriceLine(state.quoteLine);state.quoteLine=null;}
-    if(state.staleTimer)clearInterval(state.staleTimer);if(state.liveClockTimer)clearInterval(state.liveClockTimer);if(state.strategyTimer)clearInterval(state.strategyTimer);
+    if(state.liveClockTimer)clearInterval(state.liveClockTimer);
     state.liveClockTimer=setInterval(refreshLiveClock,1000);
-    state.strategyTimer=setInterval(()=>{if(state.connected&&ALLOWED.has(state.ticker)&&state.developingDirty)calculateDevelopingAll();updateAllHeartbeats();},5000);
-    state.staleTimer=setInterval(()=>{if(!state.connected)return;const last=state.lastMarketMessageAt||state.socketOpenedAt;if(last&&Date.now()-last>30000)setSocket("NO MARKET UPDATES","bad");else if(state.lastTickAt&&Date.now()-state.lastTickAt>180000&&Date.now()-state.staleEvaluationAt>60000){state.staleEvaluationAt=Date.now();calculateAll();}else restoreSocketLabel();},10000);
     initChart();
     if(!ALLOWED.has(state.ticker)){if(state.candles)state.candles.setData([]);for(const mode of MODES)renderSignal(mode,{state:"SYMBOL REQUIRED",wait:"Choose XAUT-USD or XAGX-USD for strategy calculations."});if(button){button.disabled=false;button.textContent="SCAN ALL 4 STRATEGIES";}return;}
     const param=new URLSearchParams(location.search).get("api"),hf=window.huggingface?.variables?.ANALYZER_API_URL;
@@ -556,7 +566,7 @@
       if(!r.ok)throw Error(typeof data.detail==="string"?data.detail:`History HTTP ${r.status}`);
       state.metadata=data.metadata||{};for(const symbol of ALLOWED)state.bars[symbol]=normalizeBars(data.symbols?.[symbol]);
       if(!state.bars[state.ticker]?.length){setSocket("HISTORY DEGRADED","bad");for(const mode of MODES)renderSignal(mode,{state:"DATA RECOVERY",wait:data.errors?.[state.ticker]||`No initial history for ${state.ticker}.`});connect();return;}
-      if(state.candles)state.candles.setData(state.bars[state.ticker]);state.lastBucket=Math.floor(Date.now()/900);calculateAll();connect();
+      if(state.candles)state.candles.setData(state.bars[state.ticker]);connect();
     }catch(e){setSocket("HISTORY ERROR","bad");for(const mode of MODES)renderSignal(mode,{state:"OFFLINE",wait:e.message});}
     finally{if(button){button.disabled=false;button.textContent="SCAN ALL 4 STRATEGIES";}}
   }
