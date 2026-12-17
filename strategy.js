@@ -1,69 +1,400 @@
 (() => {
   "use strict";
-  const DEFAULT_API = "https://analyzer-live-api.onrender.com";
-  const SUPPORTED = new Set(["XAUT-USD", "XAGX-USD"]);
+  const API_DEFAULT = "https://analyzer-live-api.onrender.com";
+  const ALLOWED = new Set(["XAUT-USD", "XAGX-USD"]);
+  const MODES = ["SMC", "ORB", "KRM", "ICT"];
+  const STORE_KEY = "analyzer-terminal-journal-v2";
   const $ = (id) => document.getElementById(id);
-  const state = { api: null, chart: null, series: null, bars: {}, meta: {}, socket: null, ticker: null, spread: null, connected: false, lastSignal: "", reconnect: 0, stopped: false, ping: null, staleTimer: null };
-  const fmt = (x) => Number.isFinite(x) ? x.toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:5}) : "—";
-  function setSocket(text, cls=""){const e=$("socketState");e.textContent=text;e.className=`socket-state ${cls}`;$("liveTime").textContent=`STREAM · ${text}`}
-  function renderSignal(signal, tickFresh=false){
-    const card=$("signalCard"), mode=$("strategyMode").value; card.className=`signal-card ${signal.side?.toLowerCase()||""}`;
-    $("strategyLabel").textContent=`${state.ticker||"—"} · ${mode}`;
-    $("signalState").textContent=signal.state;
-    $("signalTitle").textContent=signal.side ? `${signal.side} · ${signal.state}` : signal.title;
-    $("signalNote").textContent=signal.note;
-    const fields=signal.side?[["ENTRY",signal.entry],["STOP LOSS",signal.stop],["TARGET 1",signal.tp1],["TARGET 2",signal.tp2]]:[];
-    $("signalLevels").innerHTML=fields.map(([a,b])=>`<div class="level"><span>${a}</span><strong>${fmt(b)}</strong></div>`).join("");
-    $("signalReasons").innerHTML=(signal.reasons||[]).map(x=>`<li>${x}</li>`).join("");
-    const key=signal.side?`${mode}|${signal.side}|${signal.entry}|${signal.stop}|${signal.tp1}`:"";
-    if(tickFresh&&key&&key!==state.lastSignal&&!matchMedia("(prefers-reduced-motion: reduce)").matches){card.classList.add("flash");setTimeout(()=>card.classList.remove("flash"),1300)}
-    state.lastSignal=key;
-    if(state.series){for(const p of state.priceLines||[])state.series.removePriceLine(p);state.priceLines=[];if(signal.side){for(const [price,color,title] of [[signal.entry,"#e7edf6","ENTRY"],[signal.stop,"#ff778f","SL"],[signal.tp1,"#65dda9","TP1"],[signal.tp2,"#52cfee","TP2"]])state.priceLines.push(state.series.createPriceLine({price,color,lineWidth:1,lineStyle:2,axisLabelVisible:true,title}))}}
+  const state = {
+    api: null, chart: null, candles: null, bars: {}, metadata: {}, socket: null,
+    ticker: null, sources: {}, connected: false, ping: null, staleTimer: null,
+    lastBucket: 0, lastPrice: null, lastTickAt: 0, lastQuoteAt: 0,
+    spread: null, priceLines: [], plans: {}, journal: loadJournal(), reconnect: 0,
+    stopped: false, historySync: null
+  };
+  const fmt = (v, digits = 4) => Number.isFinite(v) ? v.toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits }) : "-";
+  const escapeText = (v) => String(v ?? "");
+
+  function loadJournal() {
+    try { return JSON.parse(localStorage.getItem(STORE_KEY) || "[]").filter(x => x && x.id); }
+    catch { return []; }
   }
-  function emptySignal(title,note,stateText="NO SETUP") { return {title,note,state:stateText,side:null,reasons:[]}; }
-  function atr(bars,n=14){if(bars.length<n+1)return NaN;const tr=[];for(let i=1;i<bars.length;i++){const b=bars[i],p=bars[i-1].close;tr.push(Math.max(b.high-b.low,Math.abs(b.high-p),Math.abs(b.low-p)))}return tr.slice(-n).reduce((a,b)=>a+b,0)/n}
-  function nyParts(t){const f=new Intl.DateTimeFormat("en-US",{timeZone:"America/New_York",hour:"2-digit",minute:"2-digit",hourCycle:"h23",year:"numeric",month:"2-digit",day:"2-digit"});const o=Object.fromEntries(f.formatToParts(new Date(t*1000)).map(x=>[x.type,x.value]));return {date:`${o.year}-${o.month}-${o.day}`,hm:`${o.hour}:${o.minute}`}}
-  function sgHour(t){return Number(new Intl.DateTimeFormat("en-US",{timeZone:"Asia/Singapore",hour:"2-digit",hourCycle:"h23"}).format(new Date(t*1000)))}
-  function barsClosed(symbol=state.ticker){const now=Math.floor(Date.now()/1000);return (state.bars[symbol]||[]).filter(b=>b.time+900<=now)}
-  function targetPool(bars,side,from){const arr=bars.slice(Math.max(0,from),-1);if(!arr.length)return NaN;return side==="LONG"?Math.max(...arr.map(b=>b.high)):Math.min(...arr.map(b=>b.low))}
-  function plan(side,entry,stop,tp1,mode,note,reasons){if(![entry,stop,tp1].every(Number.isFinite))return emptySignal("Levels unavailable","Required price inputs are missing.");const risk=Math.abs(entry-stop);if(risk<=0)return emptySignal("Levels unavailable","Calculated risk distance is zero.");const direction=side==="LONG"?1:-1;let tp2=tp1;if(mode==="ORB")tp2=entry+direction*risk*2;else {const ext=targetPool(barsClosed(),side,Math.max(0,barsClosed().length-60));tp2=Number.isFinite(ext)&&direction*(ext-entry)>direction*(tp1-entry)?ext:entry+direction*risk*(mode==="KRM"?3:2.5)}const rr=Math.abs((tp2-entry)/risk);if((mode==="KRM"&&rr<3)||(mode==="ICT"&&rr<2))return emptySignal("Setup rejected",`Opposing liquidity only offers ${rr.toFixed(2)}R; minimum reward/risk gate failed.`,"FILTERED");return {state:"SCENARIO READY",side,entry,stop,tp1,tp2,note,reasons:[...reasons,`Reward/risk to TP2: ${rr.toFixed(2)}R`,state.spread?`Live spread included: ${fmt(state.spread)} USD`:`Spread unavailable; stop buffer is ATR-only` ,"Unfilled levels expire after six 15-minute bars or the relevant session close."]}}
-  function findSweepSetup(mode,bars,symbol){
-    const a=atr(bars),minBars=mode==="SMC"?50:70;
-    if(!Number.isFinite(a)||bars.length<minBars)return emptySignal("Building history",`Need at least ${minBars} completed 15-minute bars; currently ${bars.length}.`);
-    const start=Math.max(30,bars.length-12);let found=null;
-    for(let si=start;si<bars.length-1&&!found;si++){
-      const sweep=bars[si],pool=bars.slice(Math.max(0,si-30),si);
-      if(pool.length<20)continue;
-      const ph=Math.max(...pool.map(b=>b.high)),pl=Math.min(...pool.map(b=>b.low));
-      const side=sweep.low<pl&&sweep.close>pl?"LONG":sweep.high>ph&&sweep.close<ph?"SHORT":null;
-      if(!side)continue;
-      const sweepExtreme=side==="LONG"?sweep.low:sweep.high;
-      for(let ci=si+1;ci<Math.min(bars.length,si+7);ci++){
-        const c=bars[ci],range=c.high-c.low,body=Math.abs(c.close-c.open),bull=side==="LONG",direction=bull?1:-1;
-        const displaced=range>=a*(mode==="ICT"?1.3:mode==="KRM"?1.2:1.0)&&body/(range||1)>=(mode==="ICT"?.65:.5)&&direction*(c.close-c.open)>0;
-        const gap=bull?c.low-bars[ci-2].high:bars[ci-2].low-c.high;
-        const imbalance=gap>=a*(mode==="ICT"?.25:mode==="KRM"?.1:0);
-        const struct= bull?c.close>Math.max(...bars.slice(si,ci).map(x=>x.high)):c.close<Math.min(...bars.slice(si,ci).map(x=>x.low));
-        if(!displaced||!imbalance||!struct||bars.length-1-ci>6)continue;
-        found={side,sweepExtreme,level:bull?(c.low+bars[ci-2].high)/2:(c.high+bars[ci-2].low)/2,confirm:c,index:ci,gap};break;
+  function saveJournal() {
+    try { localStorage.setItem(STORE_KEY, JSON.stringify(state.journal.slice(-1000))); }
+    catch { /* Keep the live terminal usable if storage is unavailable. */ }
+  }
+  function setSocket(label, kind = "") {
+    const e = $("socketState");
+    if (e) { e.textContent = label; e.className = `socket-state ${kind}`; }
+    const stamp = $("liveTime");
+    if (stamp && !state.lastTickAt) stamp.textContent = `STREAM - ${label}`;
+  }
+  function updateSources(source, status) {
+    state.sources[source] = status;
+    const needed = ["Kraken Spot", "XT Spot"];
+    const ready = needed.every(x => state.sources[x] === "connected");
+    const degraded = needed.some(x => state.sources[x] === "reconnecting");
+    setSocket(ready ? "LIVE - KRAKEN + XT" : degraded ? "FEED RECOVERING" : "CONNECTING VENUES", ready ? "ok" : degraded ? "bad" : "");
+    const rows = MODES.map(mode => {
+      const plan = state.plans[mode];
+      return `<tr><td>${mode}</td><td>${plan ? plan.state : "SCANNING"}</td><td>${plan?.side || "-"}</td><td>${plan ? fmt(plan.entry) : "-"}</td></tr>`;
+    }).join("");
+    const body = $("strategyMonitorBody");
+    if (body) body.innerHTML = rows;
+  }
+  function liveAgeLabel() {
+    if (!state.lastTickAt && !state.lastQuoteAt) return "WAITING FOR PRICE";
+    const age = Math.floor((Date.now() - Math.max(state.lastTickAt, state.lastQuoteAt)) / 1000);
+    return age < 5 ? "LIVE" : age < 60 ? `DELAY ${age}s` : `STALE ${Math.floor(age / 60)}m`;
+  }
+  function atr(bars, n = 14) {
+    if (bars.length < n + 1) return NaN;
+    const values = [];
+    for (let i = Math.max(1, bars.length - n); i < bars.length; i++) {
+      const b = bars[i], prev = bars[i - 1].close;
+      values.push(Math.max(b.high - b.low, Math.abs(b.high - prev), Math.abs(b.low - prev)));
+    }
+    return values.length === n ? values.reduce((a, b) => a + b, 0) / n : NaN;
+  }
+  function zoned(t, zone) {
+    const parts = new Intl.DateTimeFormat("en-CA", { timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(new Date(t * 1000));
+    return Object.fromEntries(parts.map(p => [p.type, p.value]));
+  }
+  function sessionMap(bars) {
+    const days = new Map();
+    for (const b of bars) {
+      const p = zoned(b.time, "Asia/Singapore");
+      const day = days.get(p.year + p.month + p.day) || { key: p.year + p.month + p.day, date: `${p.year}-${p.month}-${p.day}`, bars: [], asian: [], london: [] };
+      day.bars.push(b);
+      const hour = Number(p.hour), minute = Number(p.minute), hm = hour * 60 + minute;
+      if (hm >= 8 * 60 && hm < 15 * 60) day.asian.push(b);
+      const london = zoned(b.time, "Europe/London"), londonMinute = Number(london.hour) * 60 + Number(london.minute);
+      if (londonMinute >= 8 * 60 && londonMinute < 11 * 60) day.london.push(b);
+      days.set(day.key, day);
+    }
+    return [...days.values()].sort((a, b) => a.key.localeCompare(b.key));
+  }
+  function dayLiquidity(bars) {
+    const days = sessionMap(bars);
+    const prev = days.at(-2), cur = days.at(-1);
+    const levels = [];
+    if (prev?.bars.length) {
+      levels.push({ name: "PDH", price: Math.max(...prev.bars.map(b => b.high)), side: "SHORT" });
+      levels.push({ name: "PDL", price: Math.min(...prev.bars.map(b => b.low)), side: "LONG" });
+    }
+    if (cur?.asian.length) {
+      levels.push({ name: "ASIAN HIGH", price: Math.max(...cur.asian.map(b => b.high)), side: "SHORT" });
+      levels.push({ name: "ASIAN LOW", price: Math.min(...cur.asian.map(b => b.low)), side: "LONG" });
+    }
+    if (cur?.london.length) {
+      levels.push({ name: "LONDON HIGH", price: Math.max(...cur.london.map(b => b.high)), side: "SHORT" });
+      levels.push({ name: "LONDON LOW", price: Math.min(...cur.london.map(b => b.low)), side: "LONG" });
+    }
+    return { days, prev, cur, levels };
+  }
+  function swings(bars, left = 2, right = 2) {
+    const out = [];
+    for (let i = left; i < bars.length - right; i++) {
+      let high = true, low = true;
+      for (let j = i - left; j <= i + right; j++) if (j !== i) {
+        if (bars[j].high >= bars[i].high) high = false;
+        if (bars[j].low <= bars[i].low) low = false;
+      }
+      if (high) out.push({ i, type: "HIGH", price: bars[i].high, time: bars[i].time });
+      if (low) out.push({ i, type: "LOW", price: bars[i].low, time: bars[i].time });
+    }
+    return out;
+  }
+  function closedBars(symbol = state.ticker) {
+    const now = Math.floor(Date.now() / 1000);
+    return (state.bars[symbol] || []).filter(b => b.time + 900 <= now);
+  }
+  function barIntegrity(bars) {
+    if (bars.length < 70) return { ok: false, reason: `Need 70 completed candles. Have ${bars.length}.` };
+    const gaps = [];
+    for (let i = 1; i < bars.length; i++) {
+      const delta = bars[i].time - bars[i - 1].time;
+      if (delta > 900 && bars[i].time > Date.now() / 1000 - 6 * 86400) gaps.push(delta);
+    }
+    if (gaps.length) return { ok: false, reason: `Recent feed has ${gaps.length} missing interval(s). History is recovering.` };
+    return { ok: true, reason: "" };
+  }
+  function findPattern(mode, bars, symbol) {
+    const min = mode === "SMC" ? 60 : 100, volatility = atr(bars);
+    if (!Number.isFinite(volatility) || bars.length < min) return { wait: `Need ${min} completed candles for ${mode}.` };
+    const end = bars.length - 1, swingsFound = swings(bars), liquidity = dayLiquidity(bars);
+    const searchFrom = Math.max(35, end - 18);
+    for (let si = end - 8; si >= searchFrom; si--) {
+      const sweep = bars[si], prior = bars.slice(Math.max(0, si - (mode === "ICT" ? 60 : 30)), si);
+      if (prior.length < 20) continue;
+      const poolHi = Math.max(...prior.map(b => b.high)), poolLo = Math.min(...prior.map(b => b.low));
+      let side = sweep.low < poolLo && sweep.close > poolLo ? "LONG" : sweep.high > poolHi && sweep.close < poolHi ? "SHORT" : null;
+      let sweptLevel = side === "LONG" ? poolLo : poolHi, sweptName = side ? "RECENT SWING POOL" : "";
+      if (mode === "ICT") {
+        const matching = liquidity.levels.filter(x => x.side === side && (side === "LONG" ? sweep.low < x.price && sweep.close > x.price : sweep.high > x.price && sweep.close < x.price));
+        if (matching.length) { sweptLevel = matching[0].price; sweptName = matching[0].name; }
+        else if (!side || !(side === "LONG" ? sweep.low < poolLo && sweep.close > poolLo : sweep.high > poolHi && sweep.close < poolHi)) continue;
+      }
+      if (!side) continue;
+      const sweepExtreme = side === "LONG" ? sweep.low : sweep.high;
+      const pivot = swingsFound.filter(x => x.i < si && x.type === (side === "LONG" ? "HIGH" : "LOW")).at(-1);
+      if (!pivot) continue;
+      for (let ci = si + 1; ci <= Math.min(end, si + 6); ci++) {
+        const c = bars[ci], range = c.high - c.low, body = Math.abs(c.close - c.open), directionalBody = side === "LONG" ? c.close - c.open : c.open - c.close;
+        const bodyAtr = directionalBody / volatility, bodyFrac = body / Math.max(range, 1e-12);
+        const minBody = mode === "ICT" ? 1.3 : mode === "KRM" ? 1.2 : 1.0;
+        const minFrac = mode === "ICT" ? 0.65 : 0.50;
+        if (bodyAtr < minBody || bodyFrac < minFrac || directionalBody <= 0) continue;
+        const gap = side === "LONG" ? c.low - bars[ci - 2].high : bars[ci - 2].low - c.high;
+        const minGap = mode === "ICT" ? 0.25 * volatility : mode === "KRM" ? 0.10 * volatility : 0.05 * volatility;
+        if (gap < minGap) continue;
+        const broke = side === "LONG" ? c.close > pivot.price : c.close < pivot.price;
+        if (!broke) continue;
+        if (mode === "ICT") {
+          const ny = zoned(c.time, "America/New_York"), london = zoned(c.time, "Europe/London");
+          const nyMinute = Number(ny.hour) * 60 + Number(ny.minute), lonMinute = Number(london.hour) * 60 + Number(london.minute);
+          if (!((nyMinute >= 510 && nyMinute < 690) || (lonMinute >= 480 && lonMinute < 660))) return { wait: "ICT setup outside the London or New York kill zone." };
+        }
+        const fvg = side === "LONG" ? { low: bars[ci - 2].high, high: c.low } : { low: c.high, high: bars[ci - 2].low };
+        const entry = (fvg.low + fvg.high) / 2;
+        const buffer = volatility * (symbol === "XAGX-USD" ? 0.3 : 0.2) + (symbol === "XAUT-USD" ? state.spread || 0 : 0);
+        const stop = side === "LONG" ? sweepExtreme - buffer : sweepExtreme + buffer;
+        const direction = side === "LONG" ? 1 : -1;
+        const external = swings(bars.slice(Math.max(0, ci - 120), ci));
+        const targetCandidates = external.filter(x => x.type === (side === "LONG" ? "HIGH" : "LOW") && (side === "LONG" ? x.price > entry : x.price < entry)).map(x => x.price);
+        const liquidityTarget = side === "LONG" ? Math.min(...targetCandidates, Infinity) : Math.max(...targetCandidates, -Infinity);
+        const risk = Math.abs(entry - stop);
+        const targetR = Number.isFinite(liquidityTarget) && risk > 0 ? direction * (liquidityTarget - entry) / risk : 0;
+        const minR = mode === "KRM" ? 3 : mode === "ICT" ? 3.5 : mode === "SMC" ? 1.5 : 0;
+        if (mode !== "SMC" && mode !== "ICT" && mode !== "KRM") continue;
+        if (mode === "KRM" && targetR < 3) return { wait: `KRM filtered. Opposing liquidity offers ${targetR.toFixed(2)}R, below 3R.` };
+        if (mode === "ICT" && targetR < 3.5) return { wait: `ICT filtered. External liquidity offers ${targetR.toFixed(2)}R, below 3.5R.` };
+        if (mode === "SMC" && targetR < minR) return { wait: `SMC filtered. The opposing swing offers less than ${minR}R.` };
+        let tp1, tp2;
+        if (mode === "ICT") { tp1 = entry + direction * Math.min(risk * 2, targetR * risk * 0.55); tp2 = liquidityTarget; }
+        else if (mode === "KRM") { tp1 = entry + direction * Math.min(risk * 2, targetR * risk * 0.65); tp2 = liquidityTarget; }
+        else { tp1 = entry + direction * risk; tp2 = liquidityTarget; }
+        const smt = mode === "ICT" ? "SMT unavailable: token-pair correlation and synchronized divergence are not validated." : "Not applicable.";
+        const checks = [
+          `${sweptName} swept and reclaimed at ${fmt(sweptLevel)}`,
+          `Structure shift above/below confirmed swing ${fmt(pivot.price)}`,
+          `Body ${bodyAtr.toFixed(2)} ATR, body/range ${bodyFrac.toFixed(2)}, FVG ${fmt(gap)}`,
+          `Entry is the FVG midpoint. ATR buffer is ${symbol === "XAGX-USD" ? "0.3" : "0.2"} plus available spread.`,
+          mode === "ICT" ? smt : `${mode} rule set applied independently.`
+        ];
+        return { id: `${symbol}|${mode}|${c.time}`, mode, symbol, side, state: "PENDING ENTRY", entry, stop, tp1, tp2, targetR, confirmTime: c.time, confirmIndex: ci, expiresAfter: 6, note: mode === "KRM" ? "KRM reversal: sweep, MSS, displacement and FVG midpoint." : mode === "ICT" ? `ICT liquidity reversal in an active kill zone. ${smt}` : "SMC structure reversal with confirmed swing break and imbalance.", reasons: checks, levels: liquidity.levels, invalidation: sweepExtreme, currency: state.metadata[symbol]?.currency || "USD" };
       }
     }
-    if(!found)return emptySignal("No confirmed setup","Waiting for a liquidity sweep followed by structure break, directional displacement and a three-candle imbalance.");
-    const {side,sweepExtreme,level,confirm,index,gap}=found,direction=side==="LONG"?1:-1,buffer=a*(symbol==="XAGX-USD"?.3:.2)+(state.spread||0),entry=level,stop=side==="LONG"?sweepExtreme-buffer:sweepExtreme+buffer;
-    const opposing=side==="LONG"?Math.max(...bars.slice(Math.max(0,index-60),index).map(b=>b.high)):Math.min(...bars.slice(Math.max(0,index-60),index).map(b=>b.low));
-    let tp1=opposing;if(!Number.isFinite(tp1)||direction*(tp1-entry)<=0)tp1=entry+direction*a*2;
-    if(mode==="ICT"){
-      const ny=nyParts(confirm.time),lon=new Intl.DateTimeFormat("en-GB",{timeZone:"Europe/London",hour:"2-digit",minute:"2-digit",hourCycle:"h23"}).format(new Date(confirm.time*1000));
-      if(!(ny.hm>="08:30"&&ny.hm<="11:30")&&!(lon>="08:00"&&lon<="11:00"))return emptySignal("Outside ICT window","ICT entries are gated to London 08:00-11:00 or New York 08:30-11:30 local exchange time.","SESSION FILTER");
-    }
-    const rr=Math.abs((tp1-entry)/(entry-stop));if(mode==="KRM"&&rr<3)return emptySignal("KRM rejected",`Opposing liquidity offers ${rr.toFixed(2)}R; KRM requires at least 3R.`,`FILTERED`);if(mode==="ICT"&&rr<2)return emptySignal("ICT rejected",`The first liquidity objective offers ${rr.toFixed(2)}R; minimum is 2R.`,`FILTERED`);
-    return plan(side,entry,stop,tp1,mode,mode==="KRM"?"Keepssy Reversal Model - sweep - MSS - displacement - FVG midpoint":mode==="ICT"?"ICT session model - session liquidity sweep, displacement and fair value gap":"SMC structure model - liquidity sweep, break of structure and imbalance",[`${side} sweep/reclaim at ${fmt(side==="LONG"?sweepExtreme:sweepExtreme)}`,`Displacement candle range ${fmt(confirm.high-confirm.low)} - FVG ${fmt(gap)}`,`Entry at FVG midpoint ${fmt(entry)} - ATR(14) buffer ${(symbol==="XAGX-USD"?.3:.2).toFixed(1)}-`,mode==="ICT"?"SMT confirmation is unavailable; XAUT/XAGX token correlation is not assumed.":mode==="KRM"?"KRM 3R minimum filter applied; unfilled reference expires after six M15 bars.":"Rule-based SMC proxy; discretionary interpretation is not implied."]);
+    return { wait: mode === "ICT" ? "Waiting for PDH, PDL or Asian liquidity sweep in a kill zone." : "Waiting for sweep, confirmed structure shift, directional body displacement and FVG." };
   }
-  function orb(bars){if(bars.length<4)return emptySignal("Waiting for New York open","Need intraday bars around the 09:30 New York opening range.");const indexed=new Map();for(const b of bars){const p=nyParts(b.time);if(!indexed.has(p.date))indexed.set(p.date,[]);indexed.get(p.date).push({...b,hm:p.hm})}const days=[...indexed.keys()].sort();const day=indexed.get(days.at(-1))||[],opening=day.find(b=>b.hm==="09:30");if(!opening)return emptySignal("Opening range not available","Waiting for the 09:30–09:45 New York 15-minute bar.");const close=day.filter(b=>b.time>opening.time).at(-1);if(!close)return emptySignal("Opening range formed",`OR high ${fmt(opening.high)} · OR low ${fmt(opening.low)}. Waiting for a completed close outside range.`,"ARMED");if(close.hm>="16:00")return emptySignal("ORB window expired","New York cash-session window is closed.","EXPIRED");const a=atr(bars),side=close.close>opening.high?"LONG":close.close<opening.low?"SHORT":null;if(!side)return emptySignal("Opening range formed",`OR high ${fmt(opening.high)} · OR low ${fmt(opening.low)}. No confirmed breakout yet.`,"ARMED");const entry=close.close,stop=side==="LONG"?opening.low:opening.high,risk=Math.abs(entry-stop);return {state:"BREAKOUT SCENARIO",side,entry,stop,tp1:entry+(side==="LONG"?1:-1)*risk,tp2:entry+(side==="LONG"?2:-2)*risk,note:"NY opening-range breakout · completed 15-minute close confirmation",reasons:[`15-minute opening range ${fmt(opening.low)}–${fmt(opening.high)}`,`ATR(14): ${fmt(a)} · stop at the opposite OR edge`,`Targets: 1R and 2R · expires at 16:00 America/New_York`,"The underlying token trades 24/7; this is a New York time-window proxy."]}}
-  function calculate(tickFresh=false){const mode=$("strategyMode").value,symbol=state.ticker,bars=barsClosed();if(!SUPPORTED.has(symbol)){renderSignal(emptySignal("Symbol not supported","Live strategy terminal supports XAUT-USD and XAGX-USD."));return}if(!state.connected){renderSignal(emptySignal("Live feed disconnected","Chart history may remain visible; signal levels are suppressed until WebSocket is live.","STALE / OFFLINE"));return}if(!state.symbolTickAt?.[symbol]||Date.now()-state.symbolTickAt[symbol]>180000){renderSignal(emptySignal("Live price stale","No live update for 3 minutes. Reconnect before using displayed scenarios.","STALE"));return}state.spread=state.symbolSpread?.[symbol]??null;const s=mode==="ORB"?orb(bars):findSweepSetup(mode,bars,symbol);renderSignal(s,tickFresh)}
-  function initChart(){if(state.chart||!window.LightweightCharts)return;const L=window.LightweightCharts,el=$("liveChart");state.chart=L.createChart(el,{layout:{background:{type:"solid",color:"#0b121d"},textColor:"#aab9ca",fontFamily:"ui-monospace,monospace"},grid:{vertLines:{color:"#172638"},horzLines:{color:"#172638"}},rightPriceScale:{borderColor:"#26384c"},timeScale:{borderColor:"#26384c",timeVisible:true,secondsVisible:false},crosshair:{mode:L.CrosshairMode.Normal},width:el.clientWidth,height:el.clientHeight});state.series=state.chart.addSeries(L.CandlestickSeries,{upColor:"#4ed7a1",downColor:"#ff657e",borderVisible:false,wickUpColor:"#4ed7a1",wickDownColor:"#ff657e"});new ResizeObserver(()=>{if(el.clientWidth)state.chart.applyOptions({width:el.clientWidth,height:el.clientHeight})}).observe(el)}
-  function upsertCandle(symbol,tick){const slot=Math.floor(tick.time/900)*900,bars=state.bars[symbol]||(state.bars[symbol]=[]);let last=bars.at(-1);if(!last||last.time<slot){last={time:slot,open:tick.price,high:tick.price,low:tick.price,close:tick.price,volume:0};bars.push(last)}else if(last.time===slot){last.high=Math.max(last.high,tick.price);last.low=Math.min(last.low,tick.price);last.close=tick.price;last.volume+=(Number(tick.volume)||0)}else return;if(bars.length>600)bars.splice(0,bars.length-600);if(symbol===state.ticker&&state.series){try{state.series.update(last)}catch{state.series.setData(bars)}}}
-  function connect(){if(state.stopped||!state.api)return;const url=state.api.replace(/^http/,"ws")+"/ws/v1/market",ws=new WebSocket(url);state.socket=ws;ws.onopen=()=>{state.connected=true;state.reconnect=0;setSocket("CONNECTING VENUES");state.ping=setInterval(()=>{if(ws.readyState===1)ws.send(JSON.stringify({type:"ping"}))},20000)};ws.onmessage=e=>{let m;try{m=JSON.parse(e.data)}catch{return}if(m.type==="ready"){state.sources={};setSocket("CONNECTING VENUES");return}if(m.type==="source"){state.sources=state.sources||{};state.sources[m.source]=m.status;const ready=state.sources["Kraken Spot"]==="connected"&&state.sources["XT Spot"]==="connected";setSocket(ready?"LIVE - KRAKEN + XT":"CONNECTING VENUES",ready?"ok":"");return}if(m.type==="error"){setSocket("STREAM ERROR","bad");$("signalNote").textContent=m.message;return}if(m.type!=="tick")return;const sym=String(m.symbol||"").toUpperCase(),firstSymbolTick=!state.symbolTickAt?.[sym];state.lastTickAt=Date.now();state.symbolTickAt=state.symbolTickAt||{};state.symbolTickAt[sym]=Date.now();state.symbolSpread=state.symbolSpread||{};state.symbolSpread[sym]=m.spread!=null&&Number.isFinite(Number(m.spread))?Number(m.spread):null;if(sym===state.ticker)state.spread=state.symbolSpread[sym];upsertCandle(sym,m);if(sym===state.ticker){$("livePrice").textContent=`${sym} · ${fmt(m.price)} ${m.currency||"USDT"}`;$("liveTime").textContent=`STREAM · ${new Date(m.time*1000).toLocaleTimeString()} · ${m.exchange||"VENUE"}`;if(firstSymbolTick)calculate(true);if(Math.floor(m.time/900)>state.lastBucket){state.lastBucket=Math.floor(m.time/900);calculate(true)}}};ws.onclose=()=>{if(ws!==state.socket)return;clearInterval(state.ping);state.connected=false;setSocket("RECONNECTING","bad");calculate();if(!state.stopped){const delay=Math.min(30000,1500*2**state.reconnect++);setTimeout(connect,delay)}};ws.onerror=()=>setSocket("CONNECTION ERROR","bad")}
-  async function start(ticker){state.stopped=true;const oldSocket=state.socket;state.socket=null;if(oldSocket)oldSocket.close();clearInterval(state.ping);state.stopped=false;state.symbolTickAt={};state.symbolSpread={};state.ticker=ticker.toUpperCase();state.spread=null;state.lastTickAt=0;state.sources={};setSocket("LOADING HISTORY");if(state.staleTimer)clearInterval(state.staleTimer);state.staleTimer=setInterval(()=>{const t=state.symbolTickAt?.[state.ticker];if(t&&Date.now()-t>180000){setSocket("PRICE FEED STALE","bad");calculate()}},15000);initChart();if(!SUPPORTED.has(state.ticker)){state.bars={};if(state.series)state.series.setData([]);renderSignal(emptySignal("Symbol not supported","Choose XAUT-USD or XAGX-USD for the live strategy terminal."));setSocket("STRATEGY SYMBOL REQUIRED");return}const param=new URLSearchParams(location.search).get("api"),hf=window.huggingface?.variables?.ANALYZER_API_URL;state.api=(hf||param||DEFAULT_API).replace(/\/$/,"");try{const res=await fetch(`${state.api}/api/v1/history`,{cache:"no-store"});const payload=await res.json();if(!res.ok)throw Error(payload.detail||`History HTTP ${res.status}`);state.bars=payload.symbols||{};state.meta=payload.metadata||{};if(!state.bars[state.ticker]?.length)throw Error(`No intraday bars returned for ${state.ticker}`);state.bars[state.ticker]=state.bars[state.ticker].slice(-600);initChart();state.series.setData(state.bars[state.ticker]);state.lastBucket=Math.floor(Date.now()/900000);renderSignal(emptySignal("Waiting for live tick","History loaded. Connecting the shared two-symbol WebSocket feed.","CONNECTING"));connect()}catch(e){setSocket("HISTORY ERROR","bad");renderSignal(emptySignal("Live feed unavailable",e.message,"OFFLINE"))}}
-  window.StrategyTerminal={start,calculate};$("strategyMode")?.addEventListener("change",calculate);
+  function orbSetup(bars, symbol) {
+    if (bars.length < 20) return { wait: "Need recent candles to build the New York opening range." };
+    const byDate = new Map();
+    for (const b of bars) { const p = zoned(b.time, "America/New_York"), key = `${p.year}-${p.month}-${p.day}`; if (!byDate.has(key)) byDate.set(key, []); byDate.get(key).push({ ...b, ...p }); }
+    const dates = [...byDate.keys()].sort(), day = byDate.get(dates.at(-1)) || [];
+    const dateParts = dates.at(-1)?.split("-").map(Number) || [];
+    const weekday = dateParts.length ? new Date(Date.UTC(dateParts[0], dateParts[1] - 1, dateParts[2])).getUTCDay() : 0;
+    if (weekday === 0 || weekday === 6) return { wait: "ORB waits for a weekday New York session." };
+    const openBar = day.find(b => b.hour === "09" && b.minute === "30");
+    if (!openBar) return { wait: "Waiting for the 09:30-09:45 New York opening candle." };
+    const completedRange = day.filter(b => b.time === openBar.time);
+    if (!completedRange.length || bars.at(-1).time < openBar.time + 900) return { wait: "Waiting for the 09:30-09:45 New York opening candle to close." };
+    const orHigh = Math.max(...completedRange.map(b => b.high)), orLow = Math.min(...completedRange.map(b => b.low));
+    const current = day.filter(b => b.time > openBar.time).at(-1);
+    if (!current) return { wait: `Opening range formed. ORH ${fmt(orHigh)}, ORL ${fmt(orLow)}.` };
+    if (current.hour > "16" || (current.hour === "16" && current.minute >= "00")) return { wait: "ORB session expired at the New York cash close." };
+    const a = atr(bars), buffer = a * 0.1;
+    const width = orHigh - orLow;
+    if (!Number.isFinite(a) || width < a * 0.3 || width > a * 2.0) return { wait: "Opening range filtered by the 0.3-2.0 ATR width rule." };
+    const side = current.close > orHigh + buffer ? "LONG" : current.close < orLow - buffer ? "SHORT" : null;
+    if (!side) return { wait: `ORB armed. ORH ${fmt(orHigh)}, ORL ${fmt(orLow)}. Waiting for a buffered close.` };
+    const entry = current.close, stop = side === "LONG" ? orLow : orHigh, direction = side === "LONG" ? 1 : -1, risk = Math.abs(entry - stop);
+    const id = `${symbol}|ORB|${dates.at(-1)}|${side}`;
+    return { id, mode: "ORB", symbol, side, state: "PENDING ENTRY", entry, stop, tp1: entry + direction * risk, tp2: entry + direction * risk * 2, targetR: 2, confirmTime: current.time, confirmIndex: bars.findIndex(b => b.time === current.time), expiresAfter: 26, note: "New York 15-minute opening range breakout with a 0.1 ATR buffer.", reasons: [`ORH ${fmt(orHigh)}, ORL ${fmt(orLow)}, width ${fmt(width)}.`, `Breakout close cleared the range by ${fmt(buffer)}.`, "Targets are 1R and 2R. Stop is at the opposite opening-range edge.", "NY timing is a research window for this 24/7 token market."], currency: state.metadata[symbol]?.currency || "USD" };
+  }
+  function lifecycle(plan, bars) {
+    if (!plan?.id || !Number.isFinite(plan.confirmIndex)) return plan;
+    const later = bars.slice(plan.confirmIndex + 1);
+    let status = "PENDING ENTRY", filled = false, tp1Hit = false, stateAt = plan.confirmTime;
+    for (const b of later) {
+      const long = plan.side === "LONG", hitEntry = long ? b.low <= plan.entry : b.high >= plan.entry;
+      const hitStop = long ? b.low <= plan.stop : b.high >= plan.stop;
+      const hitTp1 = long ? b.high >= plan.tp1 : b.low <= plan.tp1;
+      const hitTp2 = long ? b.high >= plan.tp2 : b.low <= plan.tp2;
+      if (!filled && hitEntry && (hitStop || hitTp1 || hitTp2)) return { ...plan, state: "AMBIGUOUS BAR", note: "Entry and an exit level were both inside one candle. Tick order is unavailable, so outcome is ambiguous." };
+      if (!filled && hitEntry) { filled = true; status = "ENTRY TOUCHED"; stateAt = b.time; }
+      if (!filled && !hitEntry && hitStop) return { ...plan, state: "INVALIDATED", stateAt: b.time };
+      if (filled) {
+        if (hitStop && (hitTp1 || hitTp2)) return { ...plan, state: "AMBIGUOUS BAR", note: "Stop and target were inside the same candle. Tick order is unavailable." };
+        if (hitStop) return { ...plan, state: "SL HIT", stateAt: b.time };
+        if (hitTp2) return { ...plan, state: "TP2 HIT", stateAt: b.time, rResult: plan.targetR };
+        if (hitTp1) { tp1Hit = true; status = "TP1 HIT"; stateAt = b.time; }
+      }
+      if (b.time > plan.confirmTime + plan.expiresAfter * 900) {
+        if (!filled) return { ...plan, state: "EXPIRED", stateAt: b.time };
+        const direction = plan.side === "LONG" ? 1 : -1;
+        return { ...plan, state: "TIME EXIT", stateAt: b.time, rResult: direction * (b.close - plan.entry) / Math.abs(plan.entry - plan.stop) };
+      }
+    }
+    if (bars.at(-1)?.time > plan.confirmTime + plan.expiresAfter * 900) {
+      const last = bars.at(-1);
+      if (!filled) return { ...plan, state: "EXPIRED", stateAt: last.time };
+      const direction = plan.side === "LONG" ? 1 : -1;
+      return { ...plan, state: "TIME EXIT", stateAt: last.time, rResult: direction * (last.close - plan.entry) / Math.abs(plan.entry - plan.stop) };
+    }
+    return { ...plan, state: tp1Hit ? "TP1 HIT" : status, stateAt };
+  }
+  function isTerminal(s) { return ["TP2 HIT", "SL HIT", "INVALIDATED", "EXPIRED", "AMBIGUOUS BAR", "TIME EXIT"].includes(s?.state); }
+  function recordPlan(plan) {
+    if (!plan?.id) return;
+    const existing = state.journal.find(x => x.id === plan.id);
+    if (!existing) state.journal.push({ ...plan, createdAt: Date.now(), updatedAt: Date.now(), status: plan.state });
+    else { Object.assign(existing, plan, { updatedAt: Date.now(), status: plan.state }); }
+    state.journal = state.journal.slice(-1000);
+    saveJournal();
+  }
+  function validateSignal(p) {
+    if (!p || !p.side || ![p.entry,p.stop,p.tp1,p.tp2].every(Number.isFinite)) return false;
+    return p.side === "LONG" ? p.stop < p.entry && p.entry < p.tp1 && p.tp1 <= p.tp2 : p.stop > p.entry && p.entry > p.tp1 && p.tp1 >= p.tp2;
+  }
+  function renderReasons(items) {
+    const root = $("signalReasons"); if (!root) return;
+    root.replaceChildren();
+    for (const item of items || []) { const li = document.createElement("li"); li.textContent = escapeText(item); root.append(li); }
+  }
+  function renderSignal(plan, tickFresh = false) {
+    const card = $("signalCard"), mode = $("strategyMode")?.value || "SMC";
+    if (!card) return;
+    card.className = `signal-card ${plan?.side?.toLowerCase() || ""} mode-${mode.toLowerCase()}`;
+    const shown = plan && validateSignal(plan) ? plan : null;
+    $("strategyLabel").textContent = `${state.ticker || "-"} | ${mode}`;
+    $("signalState").textContent = plan?.state || "NO SETUP";
+    $("signalTitle").textContent = shown ? `${shown.side} | ${shown.state}` : plan?.title || (plan?.state === "REJECTED" ? "SETUP REJECTED" : "WAITING");
+    $("signalNote").textContent = shown ? plan.note : plan?.wait || plan?.note || "No valid setup is active.";
+    const fields = shown ? [["ENTRY", shown.entry],["STOP LOSS",shown.stop],["TARGET 1",shown.tp1],["TARGET 2",shown.tp2],["RISK / REWARD",`${Math.abs((shown.tp2-shown.entry)/(shown.entry-shown.stop)).toFixed(2)}R`],["VALID UNTIL",new Date((shown.confirmTime+shown.expiresAfter*900)*1000).toLocaleTimeString()]] : [];
+    $("signalLevels").replaceChildren();
+    for (const [label,value] of fields) { const box=document.createElement("div"), title=document.createElement("span"), text=document.createElement("strong");box.className="level";title.textContent=label;text.textContent=typeof value==="number"?fmt(value):String(value);box.append(title,text);$("signalLevels").append(box); }
+    renderReasons(plan?.reasons || []);
+    const key = shown?.id || "";
+    if (tickFresh && key && key !== state.lastSignal && !matchMedia("(prefers-reduced-motion: reduce)").matches) { card.classList.add("flash");setTimeout(()=>card.classList.remove("flash"),1200); }
+    state.lastSignal = key;
+    if (state.candles) { for (const line of state.priceLines) state.candles.removePriceLine(line);state.priceLines=[];if(shown){for(const [price,color,title] of [[shown.entry,"#dbe6f4","ENTRY"],[shown.stop,"#ff526d","SL"],[shown.tp1,"#00e5a0","TP1"],[shown.tp2,"#22d3ee","TP2"]])state.priceLines.push(state.candles.createPriceLine({price,color,lineWidth:1,lineStyle:2,axisLabelVisible:true,title}));} }
+  }
+  function evaluateMode(mode, bars, symbol) {
+    const integrity = barIntegrity(bars);
+    if (!state.connected) return { state: "OFFLINE", wait: "Live exchange connection is offline." };
+    if (!integrity.ok) return { state: "DATA CHECK", wait: integrity.reason };
+    if (!state.lastTickAt || Date.now() - state.lastTickAt > 180000) return { state: "STALE", wait: "No recent exchange price. Signals are suppressed until the feed is current." };
+    const candidate = mode === "ORB" ? orbSetup(bars, symbol) : findPattern(mode, bars, symbol);
+    if (!candidate?.id) return { state: candidate?.wait?.includes("filtered") ? "FILTERED" : "WAITING", wait: candidate?.wait || "No setup." };
+    return lifecycle(candidate, bars);
+  }
+  function calculateAll(tickFresh = false) {
+    const symbol = state.ticker, bars = closedBars(symbol);
+    if (!ALLOWED.has(symbol)) { renderSignal({ state: "SYMBOL REQUIRED", wait: "Choose XAUT-USD or XAGX-USD for strategy calculations." }); return; }
+    for (const mode of MODES) {
+      const previous = state.plans[mode], next = evaluateMode(mode, bars, symbol);
+      state.plans[mode] = next;
+      if (next.id) recordPlan(next);
+      else if (previous?.id && !isTerminal(previous) && previous.state !== "SUPERSEDED") recordPlan({ ...previous, state: "SUPERSEDED", updatedAt: Date.now() });
+      if (previous?.id && previous.id !== next.id && !isTerminal(previous)) recordPlan({ ...previous, state: "SUPERSEDED" });
+    }
+    const chosen = state.plans[$("strategyMode")?.value || "SMC"];
+    renderSignal(chosen, tickFresh);
+    renderMonitor();
+    renderSessionLevels(bars);
+  }
+  function renderMonitor() {
+    const body = $("strategyMonitorBody"); if (!body) return;
+    body.replaceChildren();
+    for (const mode of MODES) {
+      const plan = state.plans[mode] || { state: "SCANNING", wait: "" }, row = document.createElement("tr");
+      for (const text of [mode, plan.state, plan.side || "-", plan.entry ? fmt(plan.entry) : plan.wait || "-"]) { const td=document.createElement("td");td.textContent=text;row.append(td); }
+      body.append(row);
+    }
+  }
+  function renderSessionLevels(bars) {
+    const root = $("sessionLevels"); if (!root) return;
+    const map = dayLiquidity(bars);
+    root.textContent = [...map.levels, ...(map.prev?.bars?.length ? [{name:"PDL/PDH",price:`${fmt(Math.min(...map.prev.bars.map(b=>b.low)))} / ${fmt(Math.max(...map.prev.bars.map(b=>b.high)))}`} ] : [])].map(x=>`${x.name} ${typeof x.price === "number" ? fmt(x.price) : x.price}`).join(" | ") || "Session levels build as data arrives.";
+  }
+  function initChart() {
+    if(state.chart||!window.LightweightCharts)return;
+    const L=window.LightweightCharts,el=$("liveChart");
+    state.chart=L.createChart(el,{layout:{background:{type:"solid",color:"#0b121d"},textColor:"#aab9ca",fontFamily:"ui-monospace,monospace"},grid:{vertLines:{color:"#172638"},horzLines:{color:"#172638"}},rightPriceScale:{borderColor:"#26384c"},timeScale:{borderColor:"#26384c",timeVisible:true,secondsVisible:false},crosshair:{mode:L.CrosshairMode.Normal},width:el.clientWidth,height:el.clientHeight});
+    state.candles=state.chart.addSeries(L.CandlestickSeries,{upColor:"#00e5a0",downColor:"#ff526d",borderVisible:false,wickUpColor:"#00e5a0",wickDownColor:"#ff526d"});
+    new ResizeObserver(()=>{if(el.clientWidth)state.chart.applyOptions({width:el.clientWidth,height:el.clientHeight});}).observe(el);
+  }
+  function normalizeBars(rows) {
+    const map=new Map();
+    for(const b of rows||[]){if(!b||![b.time,b.open,b.high,b.low,b.close].every(Number.isFinite))continue;if(b.high<Math.max(b.open,b.close,b.low)||b.low>Math.min(b.open,b.close,b.high))continue;map.set(b.time,{...b,volume:Number(b.volume)||0});}
+    return [...map.values()].sort((a,b)=>a.time-b.time);
+  }
+  function mergeBars(symbol,incoming) {
+    state.bars[symbol]=normalizeBars([...(state.bars[symbol]||[]),...(incoming||[])]).slice(-1500);
+    if(symbol===state.ticker&&state.candles)state.candles.setData(state.bars[symbol]);
+  }
+  function upsertCandle(m) {
+    const symbol=m.symbol, bars=state.bars[symbol]||(state.bars[symbol]=[]), slot=Math.floor(m.time/900)*900;
+    let last=bars.at(-1);
+    if(!last||slot>last.time+900){
+      if(last&&slot>last.time+900){state.dataGap=true;syncHistory();}
+      last={time:slot,open:m.price,high:m.price,low:m.price,close:m.price,volume:0};bars.push(last);
+    }else if(slot===last.time){last.high=Math.max(last.high,m.price);last.low=Math.min(last.low,m.price);last.close=m.price;if(m.kind==="trade")last.volume+=Number(m.volume)||0;}
+    else return;
+    while(bars.length>1500)bars.shift();
+    if(symbol===state.ticker&&state.candles){try{state.candles.update(last);}catch{state.candles.setData(bars);}}
+  }
+  async function syncHistory() {
+    if(state.historySync||!state.api)return state.historySync;
+    state.historySync=(async()=>{try{const r=await fetch(`${state.api}/api/v1/history`,{cache:"no-store"});const data=await r.json();if(!r.ok)throw Error(data.detail||`History HTTP ${r.status}`);for(const s of ALLOWED)mergeBars(s,data.symbols?.[s]);state.metadata=data.metadata||state.metadata;state.dataGap=false;calculateAll();}catch(e){setSocket("HISTORY RECOVERY FAILED","bad");}finally{state.historySync=null;}})();
+    return state.historySync;
+  }
+  function connect() {
+    if(state.stopped||!state.api)return;
+    const ws=new WebSocket(state.api.replace(/^http/,"ws")+"/ws/v1/market");state.socket=ws;
+    ws.onopen=()=>{const recovering=state.reconnect>0;state.connected=true;state.reconnect=0;setSocket("CONNECTING VENUES");clearInterval(state.ping);state.ping=setInterval(()=>{if(ws.readyState===1)ws.send(JSON.stringify({type:"ping"}));},20000);if(recovering)syncHistory();};
+    ws.onmessage=e=>{
+      let m;try{m=JSON.parse(e.data);}catch{return;}
+      if(m.type==="ready"){state.sources={};setSocket("CONNECTING VENUES");return;}
+      if(m.type==="source"){updateSources(m.source,m.status);if(Object.values(state.sources).filter(x=>x==="connected").length===2&&state.dataGap)syncHistory();return;}
+      if(m.type==="quote"){
+        if(m.symbol===state.ticker){state.lastQuoteAt=Date.now();state.lastPrice=m.price;state.spread=Number.isFinite(m.spread)?m.spread:null;$("livePrice").textContent=`${m.symbol} - ${fmt(m.price)} ${m.currency}`;$("liveTime").textContent=`QUOTE - ${m.exchange} - ${liveAgeLabel()}`;}
+        return;
+      }
+      if(m.type!=="tick")return;
+      const symbol=String(m.symbol||"").toUpperCase();
+      if(!ALLOWED.has(symbol)||!Number.isFinite(Number(m.price))||!Number.isFinite(Number(m.time)))return;
+      if(m.kind==="trade"&&symbol===state.ticker){state.lastTickAt=Date.now();state.currentPrice=Number(m.price);}
+      if(m.spread!=null&&symbol===state.ticker)state.spread=Number(m.spread);
+      upsertCandle({...m,symbol,price:Number(m.price),volume:Number(m.volume)||0});
+      if(symbol===state.ticker){$("livePrice").textContent=`${symbol} - ${fmt(m.price)} ${m.currency||"USDT"}`;$("liveTime").textContent=`${m.kind==="trade"?"TRADE":"PRICE"} - ${m.exchange||"VENUE"} - ${liveAgeLabel()}`;const bucket=Math.floor(m.time/900);if(bucket>state.lastBucket){state.lastBucket=bucket;calculateAll(true);}}
+    };
+    ws.onclose=()=>{if(ws!==state.socket)return;clearInterval(state.ping);state.connected=false;setSocket("RECONNECTING","bad");calculateAll();if(!state.stopped){const delay=Math.min(30000,1500*2**state.reconnect++);setTimeout(()=>{if(!state.stopped)connect();},delay);}};
+    ws.onerror=()=>setSocket("CONNECTION ERROR","bad");
+  }
+  async function start(ticker) {
+    state.stopped=true;const old=state.socket;state.socket=null;if(old)old.close();clearInterval(state.ping);state.stopped=false;
+    state.ticker=ticker.toUpperCase();state.bars={};state.plans={};state.sources={};state.lastTickAt=0;state.lastQuoteAt=0;state.spread=null;state.dataGap=false;
+    if(state.staleTimer)clearInterval(state.staleTimer);
+    state.staleTimer=setInterval(()=>{if(state.lastTickAt&&Date.now()-state.lastTickAt>180000){setSocket("PRICE FEED STALE","bad");calculateAll();}},15000);
+    initChart();
+    if(!ALLOWED.has(state.ticker)){if(state.candles)state.candles.setData([]);renderSignal({state:"SYMBOL REQUIRED",wait:"Choose XAUT-USD or XAGX-USD for strategy calculations."});return;}
+    const param=new URLSearchParams(location.search).get("api"),hf=window.huggingface?.variables?.ANALYZER_API_URL;
+    state.api=(hf||param||API_DEFAULT).replace(/\/$/,"");setSocket("LOADING HISTORY");
+    try{const r=await fetch(`${state.api}/api/v1/history`,{cache:"no-store"}),data=await r.json();if(!r.ok)throw Error(data.detail||`History HTTP ${r.status}`);state.metadata=data.metadata||{};for(const s of ALLOWED)state.bars[s]=normalizeBars(data.symbols?.[s]);if(!state.bars[state.ticker]?.length){setSocket("HISTORY DEGRADED","bad");renderSignal({state:"DATA RECOVERY",wait:data.errors?.[state.ticker]||`No initial history for ${state.ticker}. Live trades will rebuild candles.`});connect();return}if(state.candles)state.candles.setData(state.bars[state.ticker]);state.lastBucket=Math.floor(Date.now()/900);calculateAll();connect();}
+    catch(e){setSocket("HISTORY ERROR","bad");renderSignal({state:"OFFLINE",wait:e.message});}
+  }
+  function selectMode(mode){const select=$("strategyMode");if(select)select.value=mode;calculateAll();}
+  function renderPerformance() {
+    const body=$("strategyJournalBody");if(!body)return;
+    const rows=MODES.map(mode=>{const items=state.journal.filter(x=>x.mode===mode),resolved=items.filter(x=>["TP2 HIT","SL HIT","TIME EXIT"].includes(x.status)),wins=resolved.filter(x=>x.status==="TP2 HIT").length,avg=resolved.length?resolved.reduce((s,x)=>s+(x.status==="TP2 HIT"?Number(x.rResult)||0:x.status==="SL HIT"?-1:Number(x.rResult)||0),0)/resolved.length:NaN;return {mode,signals:items.length,resolved:resolved.length,win:resolved.length?`${(wins/resolved.length*100).toFixed(1)}%`:"-",avg:Number.isFinite(avg)?`${avg.toFixed(2)}R`:"-"};});
+    body.replaceChildren();for(const x of rows){const tr=document.createElement("tr");for(const v of [x.mode,x.signals,x.resolved,x.win,x.avg]){const td=document.createElement("td");td.textContent=String(v);tr.append(td);}body.append(tr);}
+    const journal=$("journalRows");if(journal){journal.replaceChildren();for(const x of state.journal.slice(-100).reverse()){const tr=document.createElement("tr");for(const v of [new Date(x.createdAt).toLocaleString(),x.symbol,x.mode,x.side,x.state,fmt(x.entry),fmt(x.stop),fmt(x.tp1),fmt(x.tp2)]){const td=document.createElement("td");td.textContent=String(v);tr.append(td);}journal.append(tr);}}
+  }
+  window.StrategyTerminal={start,calculate:calculateAll,selectMode,renderPerformance};
+  $("strategyMode")?.addEventListener("change",calculateAll);
+  $("marketSymbol")?.addEventListener("change",e=>start(e.target.value));
+  if($("marketSymbol"))start($("marketSymbol").value);
+  document.querySelectorAll("[data-terminal-tab]").forEach(btn=>btn.addEventListener("click",()=>{document.querySelectorAll("[data-terminal-tab]").forEach(x=>x.classList.toggle("active",x===btn));document.querySelectorAll("[data-terminal-panel]").forEach(x=>x.hidden=x.dataset.terminalPanel!==btn.dataset.terminalTab);if(btn.dataset.terminalTab==="performance"){renderPerformance();window.renderRangePerformance?.();}}));
 })();

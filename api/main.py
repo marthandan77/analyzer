@@ -33,7 +33,7 @@ ORIGINS = {
     if origin.strip()
 }
 
-app = FastAPI(title="Analyzer Live Market API", version="1.1.0")
+app = FastAPI(title="Analyzer Live Market API", version="1.2.0")
 app.add_middleware(CORSMiddleware, allow_origins=sorted(ORIGINS), allow_methods=["GET"], allow_headers=["*"])
 
 
@@ -45,6 +45,7 @@ def _history_payload() -> dict[str, Any]:
             return cached
         symbols: dict[str, list[dict[str, Any]]] = {}
         metadata: dict[str, dict[str, Any]] = {}
+        errors: dict[str, str] = {}
         for symbol in SYMBOLS:
             venue = VENUES[symbol]
             try:
@@ -52,50 +53,46 @@ def _history_payload() -> dict[str, Any]:
                     response = requests.get("https://api.kraken.com/0/public/OHLC", params={"pair": "XAUTUSD", "interval": 15}, timeout=18)
                 else:
                     response = requests.get("https://sapi.xt.com/v4/public/kline", params={"symbol": venue["symbol"], "interval": "15m", "limit": 500}, timeout=18)
-                if response.status_code == 429:
-                    raise HTTPException(status_code=503, detail=f"{venue['name']} is temporarily rate limiting intraday history. Try again later.", headers={"Retry-After": "60"})
                 response.raise_for_status()
                 payload = response.json()
-            except HTTPException:
-                raise
-            except requests.RequestException as exc:
-                raise HTTPException(status_code=502, detail=f"Intraday history fetch failed for {symbol}: {exc}") from exc
-            except ValueError as exc:
-                raise HTTPException(status_code=502, detail=f"{venue['name']} returned invalid history JSON for {symbol}.") from exc
-            if symbol == "XAUT-USD":
-                result = payload.get("result") or {}
-                result_key = next((key for key, value in result.items() if key != "last" and isinstance(value, list)), None)
-                if payload.get("error") or not result_key:
-                    raise HTTPException(status_code=503, detail=f"No 15-minute bars were returned for {symbol}.")
-                values_list = [{"time": row[0], "open": row[1], "high": row[2], "low": row[3], "close": row[4], "volume": row[6]} for row in result[result_key] if isinstance(row, list) and len(row) >= 8]
-            else:
-                if payload.get("rc") != 0 or not isinstance(payload.get("result"), list):
-                    raise HTTPException(status_code=503, detail=f"{venue['name']} has no 15-minute bars for {symbol}.")
-                values_list = [{"time": row.get("t"), "open": row.get("o"), "high": row.get("h"), "low": row.get("l"), "close": row.get("c"), "volume": row.get("q")} for row in payload["result"] if isinstance(row, dict)]
-            rows = []
-            for values in values_list:
-                try:
-                    stamp = int(values["time"])
-                    if stamp > 10_000_000_000:
-                        stamp //= 1000
-                    o, h, l, c = (float(values[name]) for name in ("open", "high", "low", "close"))
-                except (TypeError, ValueError, KeyError):
-                    continue
-                if not all(math.isfinite(value) and value > 0 for value in (o, h, l, c)) or h < max(o, c, l) or l > min(o, c, h):
-                    continue
-                try:
-                    volume = max(0, int(float(values["volume"] or 0)))
-                except (TypeError, ValueError):
-                    volume = 0
-                rows.append({"time": stamp, "open": o, "high": h, "low": l, "close": c, "volume": volume})
-            rows.sort(key=lambda row: row["time"])
-            if len(rows) < 64:
-                raise HTTPException(status_code=503, detail=f"Only {len(rows)} valid 15-minute bars are available for {symbol}; signal calculations need more history.")
-            symbols[symbol] = rows
-            metadata[symbol] = {"currency": venue["currency"], "exchange_timezone": "UTC", "exchange": venue["name"], "venue_symbol": venue["symbol"], "instrument_name": symbol, "last_bar_time": rows[-1]["time"]}
-        value = {"status": "ok", "source": "Kraken Spot (XAUT/USD) + XT Spot (XAGX/USDT)", "interval": "15m", "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "symbols": symbols, "metadata": metadata, "spread_available": False}
+                if symbol == "XAUT-USD":
+                    result = payload.get("result") or {}
+                    result_key = next((key for key, value in result.items() if key != "last" and isinstance(value, list)), None)
+                    if payload.get("error") or not result_key:
+                        raise ValueError(f"No 15-minute bars were returned for {symbol}.")
+                    values_list = [{"time": row[0], "open": row[1], "high": row[2], "low": row[3], "close": row[4], "volume": row[6]} for row in result[result_key] if isinstance(row, list) and len(row) >= 8]
+                else:
+                    if payload.get("rc") != 0 or not isinstance(payload.get("result"), list):
+                        raise ValueError(f"{venue['name']} has no 15-minute bars for {symbol}.")
+                    values_list = [{"time": row.get("t"), "open": row.get("o"), "high": row.get("h"), "low": row.get("l"), "close": row.get("c"), "volume": row.get("q")} for row in payload["result"] if isinstance(row, dict)]
+                by_time: dict[int, dict[str, Any]] = {}
+                for values in values_list:
+                    try:
+                        stamp = int(values["time"])
+                        if stamp > 10_000_000_000:
+                            stamp //= 1000
+                        o, h, l, c = (float(values[name]) for name in ("open", "high", "low", "close"))
+                        volume = max(0.0, float(values["volume"] or 0))
+                    except (TypeError, ValueError, KeyError):
+                        continue
+                    if not all(math.isfinite(value) and value > 0 for value in (o, h, l, c)) or not math.isfinite(volume) or h < max(o, c, l) or l > min(o, c, h):
+                        continue
+                    by_time[stamp] = {"time": stamp, "open": o, "high": h, "low": l, "close": c, "volume": volume}
+                rows = [by_time[key] for key in sorted(by_time)]
+                if len(rows) < 64:
+                    raise ValueError(f"Only {len(rows)} valid 15-minute bars are available for {symbol}; signal calculations need more history.")
+                symbols[symbol] = rows
+                metadata[symbol] = {"currency": venue["currency"], "exchange_timezone": "UTC", "exchange": venue["name"], "venue_symbol": venue["symbol"], "instrument_name": symbol, "last_bar_time": rows[-1]["time"], "bars": len(rows)}
+            except requests.HTTPError as exc:
+                status = exc.response.status_code if exc.response is not None else "unknown"
+                errors[symbol] = f"{venue['name']} history HTTP {status}."
+            except (requests.RequestException, ValueError, TypeError) as exc:
+                errors[symbol] = f"{venue['name']} history unavailable: {exc}"
+        value = {"status": "ok" if symbols else "error", "source": "Kraken Spot (XAUT/USD) + XT Spot (XAGX/USDT)", "interval": "15m", "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "symbols": symbols, "metadata": metadata, "errors": errors, "spread_available": False}
         HISTORY_CACHE["at"] = time.monotonic()
         HISTORY_CACHE["value"] = value
+        if not symbols:
+            raise HTTPException(status_code=503, detail={"message": "No venue history is currently available.", "errors": errors})
         return value
 
 
@@ -129,7 +126,7 @@ async def market_stream(browser: WebSocket):
         async with send_lock:
             await browser.send_json(payload)
 
-    async def relay(symbol: str, price: Any, timestamp: Any, volume: Any, venue_name: str, currency: str, spread: Any = None):
+    async def relay(symbol: str, price: Any, timestamp: Any, volume: Any, venue_name: str, currency: str, spread: Any = None, kind: str = "trade"):
         try:
             value = float(price)
             stamp = int(timestamp)
@@ -146,7 +143,7 @@ async def market_stream(browser: WebSocket):
                 spread_value = None
         except (TypeError, ValueError):
             spread_value = None
-        await send({"type": "tick", "symbol": symbol, "price": value, "time": stamp, "received_at": int(time.time()), "currency": currency, "exchange": venue_name, "volume": qty, "spread": spread_value, "spread_source": "websocket bid/ask" if spread_value is not None else None})
+        await send({"type": "quote" if kind == "quote" else "tick", "kind": kind, "symbol": symbol, "price": value, "time": stamp, "received_at": int(time.time()), "currency": currency, "exchange": venue_name, "volume": qty if kind == "trade" else 0, "spread": spread_value, "spread_source": "websocket bid/ask" if spread_value is not None else None})
 
     async def kraken_stream():
         uri = "wss://ws.kraken.com/v2"
@@ -155,22 +152,30 @@ async def market_stream(browser: WebSocket):
             try:
                 async with websockets.connect(uri, open_timeout=18, ping_interval=20, ping_timeout=20, max_size=1_000_000) as upstream:
                     await upstream.send(json.dumps({"method": "subscribe", "params": {"channel": "ticker", "symbol": ["XAUT/USD"], "event_trigger": "bbo"}, "req_id": 1}))
+                    await upstream.send(json.dumps({"method": "subscribe", "params": {"channel": "trade", "symbol": ["XAUT/USD"]}, "req_id": 2}))
+                    acknowledged = set()
                     delay = 1
                     async for raw in upstream:
                         message = json.loads(raw)
-                        if message.get("method") == "subscribe" and message.get("req_id") == 1 and message.get("success"):
-                            await send({"type": "source", "source": "Kraken Spot", "status": "connected"})
-                        if message.get("channel") == "ticker":
-                            for quote in message.get("data") or []:
-                                if quote.get("symbol") != "XAUT/USD":
-                                    continue
-                                try:
-                                    stamp = datetime.fromisoformat(str(quote.get("timestamp")).replace("Z", "+00:00")).timestamp()
-                                except (TypeError, ValueError):
-                                    stamp = time.time()
-                                bid, ask = quote.get("bid"), quote.get("ask")
+                        if message.get("method") == "subscribe" and message.get("success"):
+                            acknowledged.add(message.get("req_id"))
+                            if acknowledged == {1, 2}:
+                                await send({"type": "source", "source": "Kraken Spot", "status": "connected"})
+                        channel = message.get("channel")
+                        for item in message.get("data") or []:
+                            if item.get("symbol") != "XAUT/USD":
+                                continue
+                            try:
+                                stamp = datetime.fromisoformat(str(item.get("timestamp")).replace("Z", "+00:00")).timestamp()
+                            except (TypeError, ValueError):
+                                stamp = time.time()
+                            if channel == "ticker":
+                                bid, ask = item.get("bid"), item.get("ask")
                                 spread = float(ask) - float(bid) if bid is not None and ask is not None else None
-                                await relay("XAUT-USD", quote.get("last"), stamp, quote.get("volume"), "Kraken Spot", "USD", spread)
+                                price = item.get("last") or ((float(bid) + float(ask)) / 2 if bid is not None and ask is not None else None)
+                                await relay("XAUT-USD", price, stamp, 0, "Kraken Spot", "USD", spread, "quote")
+                            elif channel == "trade":
+                                await relay("XAUT-USD", item.get("price"), stamp, item.get("qty"), "Kraken Spot", "USD", None, "trade")
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
