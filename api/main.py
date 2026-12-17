@@ -18,7 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 LOG = logging.getLogger("analyzer.live")
 SYMBOLS = ("XAUT-USD", "XAGX-USD")
 VENUES = {
-    "XAUT-USD": {"name": "Binance Spot", "symbol": "XAUTUSDT", "currency": "USDT"},
+    "XAUT-USD": {"name": "Kraken Spot", "symbol": "XAUT/USD", "currency": "USD"},
     "XAGX-USD": {"name": "XT Spot", "symbol": "xagx_usdt", "currency": "USDT"},
 }
 HISTORY_TTL_SECONDS = 45
@@ -49,7 +49,7 @@ def _history_payload() -> dict[str, Any]:
             venue = VENUES[symbol]
             try:
                 if symbol == "XAUT-USD":
-                    response = requests.get("https://api.binance.com/api/v3/klines", params={"symbol": venue["symbol"], "interval": "15m", "limit": 500}, timeout=18)
+                    response = requests.get("https://api.kraken.com/0/public/OHLC", params={"pair": "XAUTUSD", "interval": 15}, timeout=18)
                 else:
                     response = requests.get("https://sapi.xt.com/v4/public/kline", params={"symbol": venue["symbol"], "interval": "15m", "limit": 500}, timeout=18)
                 if response.status_code == 429:
@@ -63,9 +63,11 @@ def _history_payload() -> dict[str, Any]:
             except ValueError as exc:
                 raise HTTPException(status_code=502, detail=f"{venue['name']} returned invalid history JSON for {symbol}.") from exc
             if symbol == "XAUT-USD":
-                if not isinstance(payload, list):
+                result = payload.get("result") or {}
+                result_key = next((key for key, value in result.items() if key != "last" and isinstance(value, list)), None)
+                if payload.get("error") or not result_key:
                     raise HTTPException(status_code=503, detail=f"No 15-minute bars were returned for {symbol}.")
-                values_list = [{"time": row[0], "open": row[1], "high": row[2], "low": row[3], "close": row[4], "volume": row[5]} for row in payload if isinstance(row, list) and len(row) >= 6]
+                values_list = [{"time": row[0], "open": row[1], "high": row[2], "low": row[3], "close": row[4], "volume": row[6]} for row in result[result_key] if isinstance(row, list) and len(row) >= 8]
             else:
                 if payload.get("rc") != 0 or not isinstance(payload.get("result"), list):
                     raise HTTPException(status_code=503, detail=f"{venue['name']} has no 15-minute bars for {symbol}.")
@@ -91,7 +93,7 @@ def _history_payload() -> dict[str, Any]:
                 raise HTTPException(status_code=503, detail=f"Only {len(rows)} valid 15-minute bars are available for {symbol}; signal calculations need more history.")
             symbols[symbol] = rows
             metadata[symbol] = {"currency": venue["currency"], "exchange_timezone": "UTC", "exchange": venue["name"], "venue_symbol": venue["symbol"], "instrument_name": symbol, "last_bar_time": rows[-1]["time"]}
-        value = {"status": "ok", "source": "Binance Spot (XAUT/USDT) + XT Spot (XAGX/USDT)", "interval": "15m", "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "symbols": symbols, "metadata": metadata, "spread_available": False}
+        value = {"status": "ok", "source": "Kraken Spot (XAUT/USD) + XT Spot (XAGX/USDT)", "interval": "15m", "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "symbols": symbols, "metadata": metadata, "spread_available": False}
         HISTORY_CACHE["at"] = time.monotonic()
         HISTORY_CACHE["value"] = value
         return value
@@ -115,7 +117,7 @@ def history():
 
 @app.websocket("/ws/v1/market")
 async def market_stream(browser: WebSocket):
-    """Relay direct venue trades from Binance and XT to the live chart."""
+    """Relay direct venue prices from Kraken and XT to the live chart."""
     origin = browser.headers.get("origin", "").rstrip("/")
     if origin and origin not in ORIGINS:
         await browser.close(code=1008, reason="Origin not allowed")
@@ -127,7 +129,7 @@ async def market_stream(browser: WebSocket):
         async with send_lock:
             await browser.send_json(payload)
 
-    async def relay(symbol: str, price: Any, timestamp: Any, volume: Any, venue_name: str):
+    async def relay(symbol: str, price: Any, timestamp: Any, volume: Any, venue_name: str, currency: str, spread: Any = None):
         try:
             value = float(price)
             stamp = int(timestamp)
@@ -138,26 +140,43 @@ async def market_stream(browser: WebSocket):
             return
         if symbol not in SYMBOLS or not math.isfinite(value) or value <= 0:
             return
-        await send({"type": "tick", "symbol": symbol, "price": value, "time": stamp, "received_at": int(time.time()), "currency": "USDT", "exchange": venue_name, "volume": qty, "spread": None, "spread_source": None})
+        try:
+            spread_value = float(spread) if spread is not None else None
+            if spread_value is not None and (not math.isfinite(spread_value) or spread_value < 0):
+                spread_value = None
+        except (TypeError, ValueError):
+            spread_value = None
+        await send({"type": "tick", "symbol": symbol, "price": value, "time": stamp, "received_at": int(time.time()), "currency": currency, "exchange": venue_name, "volume": qty, "spread": spread_value, "spread_source": "websocket bid/ask" if spread_value is not None else None})
 
-    async def binance_stream():
-        uri = "wss://stream.binance.com:9443/ws/xautusdt@trade"
+    async def kraken_stream():
+        uri = "wss://ws.kraken.com/v2"
         delay = 1
         while True:
             try:
                 async with websockets.connect(uri, open_timeout=18, ping_interval=20, ping_timeout=20, max_size=1_000_000) as upstream:
+                    await upstream.send(json.dumps({"method": "subscribe", "params": {"channel": "ticker", "symbol": ["XAUT/USD"], "event_trigger": "bbo"}, "req_id": 1}))
                     delay = 1
-                    await send({"type": "source", "source": "Binance Spot", "status": "connected"})
                     async for raw in upstream:
                         message = json.loads(raw)
-                        if message.get("e") == "trade":
-                            await relay("XAUT-USD", message.get("p"), message.get("T"), message.get("q"), "Binance Spot")
+                        if message.get("method") == "subscribe" and message.get("req_id") == 1 and message.get("success"):
+                            await send({"type": "source", "source": "Kraken Spot", "status": "connected"})
+                        if message.get("channel") == "ticker":
+                            for quote in message.get("data") or []:
+                                if quote.get("symbol") != "XAUT/USD":
+                                    continue
+                                try:
+                                    stamp = datetime.fromisoformat(str(quote.get("timestamp")).replace("Z", "+00:00")).timestamp()
+                                except (TypeError, ValueError):
+                                    stamp = time.time()
+                                bid, ask = quote.get("bid"), quote.get("ask")
+                                spread = float(ask) - float(bid) if bid is not None and ask is not None else None
+                                await relay("XAUT-USD", quote.get("last"), stamp, quote.get("volume"), "Kraken Spot", "USD", spread)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                LOG.warning("Binance XAUT stream reconnecting: %s", exc)
+                LOG.warning("Kraken XAUT stream reconnecting: %s", exc)
                 try:
-                    await send({"type": "source", "source": "Binance Spot", "status": "reconnecting"})
+                    await send({"type": "source", "source": "Kraken Spot", "status": "reconnecting"})
                 except (RuntimeError, WebSocketDisconnect):
                     return
                 await asyncio.sleep(delay)
@@ -191,7 +210,7 @@ async def market_stream(browser: WebSocket):
                                 raise RuntimeError("XT rejected the XAGX trade subscription")
                         data = message.get("data") or {}
                         if message.get("topic") == "trade" and data.get("s") == "xagx_usdt":
-                            await relay("XAGX-USD", data.get("p"), data.get("t"), data.get("q"), "XT Spot")
+                            await relay("XAGX-USD", data.get("p"), data.get("t"), data.get("q"), "XT Spot", "USDT")
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -203,8 +222,8 @@ async def market_stream(browser: WebSocket):
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 30)
 
-    await send({"type": "ready", "symbols": list(SYMBOLS), "source": "Binance Spot XAUT/USDT + XT Spot XAGX/USDT"})
-    tasks = [asyncio.create_task(binance_stream()), asyncio.create_task(xt_stream())]
+    await send({"type": "ready", "symbols": list(SYMBOLS), "source": "Kraken Spot XAUT/USD + XT Spot XAGX/USDT"})
+    tasks = [asyncio.create_task(kraken_stream()), asyncio.create_task(xt_stream())]
     try:
         while True:
             message = await browser.receive_json()

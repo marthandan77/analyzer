@@ -23,9 +23,9 @@ Daily market history currently uses Yahoo Finance Chart through the browser rela
 
 ## Live strategy terminal
 
-The selector offers **SMC**, **ORB**, **KRM**, and **ICT**. For XAUT-USD and XAGX-USD, one shared API history response loads both 15-minute series; Binance and XT WebSockets then stream both symbols from the same venues used for history. Ticks update the active candle in the chart and the selected rule set calculates levels from completed bars. Switching strategies does not fetch market data again.
+The selector offers **SMC**, **ORB**, **KRM**, and **ICT**. For XAUT-USD and XAGX-USD, one shared API history response loads both 15-minute series; Kraken and XT WebSockets then stream both symbols from the same venues used for history. Ticks update the active candle in the chart and the selected rule set calculates levels from completed bars. Switching strategies does not fetch market data again.
 
-- The backend uses public Binance and XT market-data endpoints for history and WebSockets. No exchange API keys are needed.
+- The backend uses public Kraken and XT market-data endpoints for history and WebSockets. No exchange API keys are needed.
 - ORB uses the 09:30 New York 15-minute opening range, with 1R/2R scenario targets.
 - SMC, KRM, and ICT use explicit rule-based sweep, structure-break, displacement, and fair-value-gap conditions. KRM applies a 3R minimum gate. ICT is session-gated and does not assume SMT confirmation between the tokenized symbols.
 - Stops add a 0.2 ATR buffer for XAUT-USD or 0.3 ATR for XAGX-USD. Venue trade streams do not include a quoted bid/ask here, so the interface labels the stop buffer ATR-only. Prices are quoted in USDT, which can differ slightly from USD.
@@ -37,10 +37,10 @@ The selector offers **SMC**, **ORB**, **KRM**, and **ICT**. For XAUT-USD and XAG
 1. Deploy this repository using its `render.yaml` Blueprint. It creates a separate free Render service called `analyzer-live-api`; it does not reuse the Stockscanner service.
 2. The expected service URL is `https://analyzer-live-api.onrender.com`. If Render assigns a different URL, open the Static Space with `?api=https://YOUR-SERVICE.onrender.com`, or provide the `ANALYZER_API_URL` browser value if your Space wrapper exposes variables.
 3. Render Free services can sleep when idle. The browser sends a small WebSocket heartbeat while the live terminal is open; the first connection after an idle period may take time to wake.
-4. Verify `https://YOUR-SERVICE.onrender.com/health`, then open the Space, select XAUT-USD or XAGX-USD, and scan. The connection indicator should show `LIVE - BINANCE + XT`.
+4. Verify `https://YOUR-SERVICE.onrender.com/health`, then open the Space, select XAUT-USD or XAGX-USD, and scan. The connection indicator should show `LIVE - KRAKEN + XT`.
 
 ## Local preview
 
 Run `python -m http.server 8000` from this folder and open `http://localhost:8000`. Set `?api=https://YOUR-SERVICE.onrender.com` after deploying the backend. The static page alone cannot run Python/yfinance or create the exchange WebSocket connections.
 
-Yahoo Finance remains the source for the separate daily range-model panel. Binance and XT are third-party sources for the live strategy terminal. Data availability, delays, history and live updates depend on their service and symbol coverage. TradingView Lightweight Charts is used for chart rendering and linked attribution is shown in the page.
+Yahoo Finance remains the source for the separate daily range-model panel. Kraken and XT are third-party sources for the live strategy terminal. Data availability, delays, history and live updates depend on their service and symbol coverage. TradingView Lightweight Charts is used for chart rendering and linked attribution is shown in the page.
