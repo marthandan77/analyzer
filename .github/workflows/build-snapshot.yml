@@ -1,20 +1,27 @@
-name: Build forecast snapshot
+name: Scan ticker and build forecast
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - "data/ohlcv.csv"
-      - "scripts/build_snapshot.py"
-      - "requirements.txt"
+    inputs:
+      ticker:
+        description: Yahoo Finance ticker, such as AAPL, 7203.T, or BMW.DE
+        required: true
+        type: string
+      eodhd_symbol:
+        description: Optional EODHD SYMBOL.EXCHANGE fallback symbol
+        required: false
+        type: string
+      finnhub_symbol:
+        description: Optional US symbol for the Finnhub quote endpoint only
+        required: false
+        type: string
 
 permissions:
   contents: write
 
 concurrency:
-  group: forecast-snapshot
-  cancel-in-progress: true
+  group: analyzer-scan
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -26,11 +33,24 @@ jobs:
           python-version: "3.11"
           cache: pip
       - run: python -m pip install -r requirements.txt
-      - run: python scripts/build_snapshot.py
-      - name: Commit updated snapshot
+      - name: Fetch history and generate forecast
+        env:
+          EODHD_API_KEY: ${{ secrets.EODHD_API_KEY }}
+          FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
+          SCAN_TICKER: ${{ inputs.ticker }}
+          EODHD_SYMBOL: ${{ inputs.eodhd_symbol }}
+          FINNHUB_SYMBOL: ${{ inputs.finnhub_symbol }}
+        run: >-
+          python scripts/run_scan.py
+          --ticker "$SCAN_TICKER"
+          --eodhd-symbol "$EODHD_SYMBOL"
+          --finnhub-symbol "$FINNHUB_SYMBOL"
+      - name: Publish latest forecast snapshot
+        env:
+          SCAN_TICKER: ${{ inputs.ticker }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add data/latest.json
-          git diff --cached --quiet || git commit -m "Update forecast snapshot"
+          git diff --cached --quiet || git commit -m "Update forecast for $SCAN_TICKER"
           git push

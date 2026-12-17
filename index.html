@@ -30,7 +30,7 @@
     </header>
     <section>
       <h2>Forecast monitor</h2>
-      <p>Reads the latest snapshot produced by the GitHub Python workflow. Upload or update authorized OHLCV data in the repository, then run the workflow.</p>
+      <p>Reads the latest forecast produced by the GitHub Python workflow. Select a ticker in GitHub Actions to run a new scan.</p>
       <gradio-lite>
         <gradio-requirements>
           pandas
@@ -48,26 +48,29 @@ async def load_snapshot():
         if response.status != 200:
             return f"Snapshot request failed with HTTP {response.status}.", [], ""
         payload = await response.json()
-        instruments = payload.get("instruments", [])
         if payload.get("status") != "ok":
             return payload.get("message", "No forecast snapshot is available yet."), [], json.dumps(payload, indent=2)
+        item = payload.get("instrument", {})
+        if not item:
+            return "Snapshot has no instrument result.", [], json.dumps(payload, indent=2)
         rows = []
-        for item in instruments:
-            for band in item.get("forecast", []):
-                rows.append([
-                    item.get("ticker", ""), band.get("quantile", ""),
-                    round(band.get("range_pct", 0), 3),
-                    round(band.get("illustrative_low", 0), 4),
-                    round(band.get("illustrative_high", 0), 4),
-                    item.get("training_rows", 0),
-                ])
-        status = f"Snapshot generated {payload.get('generated_at_utc', 'unknown time')} · {len(instruments)} instrument(s)"
+        for band in item.get("forecast", []):
+            rows.append([
+                item.get("ticker", ""), band.get("quantile", ""),
+                round(band.get("range_pct", 0), 3),
+                round(band.get("illustrative_low", 0), 4),
+                round(band.get("illustrative_high", 0), 4),
+                item.get("training_rows", 0),
+            ])
+        quote = payload.get("finnhub_quote")
+        quote_status = f" · Finnhub quote {quote.get('price')}" if quote else " · Finnhub quote unavailable"
+        status = f"{item.get('ticker', '')} · {item.get('source', 'unknown source')} · {item.get('source_bars', 0)} daily bars through {item.get('data_through', 'unknown')} · generated {payload.get('generated_at_utc', 'unknown time')}{quote_status}"
         return status, rows, json.dumps(payload, indent=2)
     except Exception as exc:
         return f"Could not load snapshot: {type(exc).__name__}: {exc}", [], ""
 
 with gr.Blocks() as demo:
-    gr.Markdown("### Published forecast snapshot\nThe data and forecasts are prepared by GitHub Actions. Refresh retrieves the latest published JSON.")
+    gr.Markdown("### Published forecast snapshot\n[Open the GitHub scan workflow](https://github.com/marthandan77/analyzer/actions/workflows/build-snapshot.yml), enter a ticker, then refresh here to load its result.")
     refresh = gr.Button("Refresh snapshot", variant="primary")
     status = gr.Markdown("Waiting for snapshot…")
     table = gr.Dataframe(

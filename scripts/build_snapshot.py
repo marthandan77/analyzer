@@ -1,9 +1,6 @@
 from __future__ import annotations
 
-import json
 import math
-from datetime import datetime, timezone
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -11,38 +8,8 @@ from sklearn.ensemble import GradientBoostingRegressor
 from sklearn.metrics import mean_absolute_error, mean_pinball_loss
 
 
-ROOT = Path(__file__).resolve().parents[1]
-INPUT = ROOT / "data" / "ohlcv.csv"
-OUTPUT = ROOT / "data" / "latest.json"
 FEATURES = ["gkyz_1d", "gkyz_5d", "gkyz_20d"]
 QUANTILES = (0.15, 0.50, 0.85)
-
-
-def load_bars() -> pd.DataFrame:
-    if not INPUT.exists():
-        raise SystemExit("Missing data/ohlcv.csv. Add authorized daily OHLCV data first.")
-    frame = pd.read_csv(INPUT)
-    required = {"ticker", "timestamp", "open", "high", "low", "close", "volume"}
-    missing = sorted(required - set(frame.columns))
-    if missing:
-        raise SystemExit(f"CSV is missing required columns: {', '.join(missing)}")
-    frame["ticker"] = frame["ticker"].astype(str).str.strip().str.upper()
-    frame["timestamp"] = pd.to_datetime(frame["timestamp"], errors="coerce", utc=True)
-    for col in ("open", "high", "low", "close", "volume"):
-        frame[col] = pd.to_numeric(frame[col], errors="coerce")
-    frame = frame.dropna(subset=list(required)).copy()
-    valid = (
-        frame["ticker"].ne("")
-        & frame[["open", "high", "low", "close"]].gt(0).all(axis=1)
-        & frame["volume"].ge(0)
-        & frame["high"].ge(frame[["open", "close", "low"]].max(axis=1))
-        & frame["low"].le(frame[["open", "close", "high"]].min(axis=1))
-    )
-    frame = frame.loc[valid].sort_values(["ticker", "timestamp"])
-    frame = frame.drop_duplicates(["ticker", "timestamp"], keep="last")
-    if frame.empty:
-        raise SystemExit("No valid OHLCV rows found in data/ohlcv.csv.")
-    return frame
 
 
 def make_features(bars: pd.DataFrame) -> pd.DataFrame:
@@ -131,23 +98,3 @@ def analyze_ticker(ticker: str, bars: pd.DataFrame) -> dict:
         "validation": metrics,
         "note": "Price bands are symmetric illustrations centered on the latest close, derived from predicted full-session range width.",
     }
-
-
-def main() -> None:
-    frame = load_bars()
-    instruments = []
-    for ticker, group in frame.groupby("ticker", sort=True):
-        instruments.append(analyze_ticker(ticker, group.reset_index(drop=True)))
-    payload = {
-        "status": "ok",
-        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
-        "source": "authorized_daily_ohlcv_csv",
-        "instruments": instruments,
-    }
-    OUTPUT.parent.mkdir(parents=True, exist_ok=True)
-    OUTPUT.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    print(f"Wrote {OUTPUT.relative_to(ROOT)} for {len(instruments)} ticker(s)")
-
-
-if __name__ == "__main__":
-    main()

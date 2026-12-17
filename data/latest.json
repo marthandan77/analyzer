@@ -1,6 +1,8 @@
 {
   "status": "waiting_for_data",
-  "message": "Add authorized daily OHLCV rows to data/ohlcv.csv, then run the GitHub Actions workflow.",
+  "message": "Run the GitHub Actions ticker scan to generate a forecast snapshot.",
   "generated_at_utc": null,
-  "instruments": []
+  "instrument": null,
+  "finnhub_quote": null,
+  "warnings": []
 }
