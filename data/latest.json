@@ -1,0 +1,6 @@
+{
+  "status": "waiting_for_data",
+  "message": "Add authorized daily OHLCV rows to data/ohlcv.csv, then run the GitHub Actions workflow.",
+  "generated_at_utc": null,
+  "instruments": []
+}
