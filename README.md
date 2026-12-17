@@ -6,7 +6,7 @@ colorTo: indigo
 sdk: static
 app_file: index.html
 pinned: false
-short_description: Global ticker range forecasts with provider-aware history and quote routing
+short_description: Global stock range forecasts with automated data routing
 ---
 
 # Volatility Quantile Analyzer
