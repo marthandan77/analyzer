@@ -6,25 +6,41 @@ colorTo: indigo
 sdk: static
 app_file: index.html
 pinned: false
-short_description: Three on-demand next-session range models for global tickers
+short_description: Global ticker range models and live XAUT/XAGX strategy scenarios
 ---
 
 # Universal Stock Analyzer
 
-A browser-only static terminal. Enter a Yahoo Finance compatible ticker, choose the history range, and click **SCAN TICKER**. One daily Yahoo Finance Chart response feeds all three models. The browser caches that response for 15 minutes.
+Browser based research terminal with three daily range models and a separate live strategy panel for XAUT-USD and XAGX-USD. The strategy panel is display-only and never places orders.
 
-## Forecast models
+## Daily range models
 
-1. **GKYZ + quantile ML** — GKYZ-style daily volatility features (1, 5, and 20 sessions) feed three quantile gradient-boosting models for next-session high-low percentage range. Shows chronological holdout MAE and P15/P85 coverage.
-2. **ATR quantile** — Wilder ATR(14) scaled by quantiles of historical session range divided by prior ATR.
-3. **GARCH(1,1)** — conditional close-return volatility calibrated against historical high-low range ratios.
+1. **GKYZ + quantile ML** - daily volatility features feed three quantile gradient-boosting models, with chronological holdout metrics.
+2. **ATR quantile** - Wilder ATR(14), calibrated against historical session range ratios.
+3. **GARCH(1,1)** - conditional close-return volatility calibrated against observed high-low ranges.
 
-Every card reports P15/P50/P85 range-width estimates, rendered as low/high illustrations around the latest close. These models estimate range, not price direction, and their historical quantiles do not guarantee future outcomes.
+Daily market history currently uses Yahoo Finance Chart through the browser relay and is cached locally for 15 minutes.
 
-## Data and deployment
+## Live strategy terminal
 
-- The interface and calculations run in the visitor's browser. It uses no Gradio Lite or Python runtime.
-- Daily OHLCV is fetched from Yahoo Finance Chart through the `r.jina.ai` browser relay. Ticker coverage and history depend on Yahoo Finance and relay availability.
-- Ticker examples: `AAPL`, `SPY`, `7203.T`, `BMW.DE`, and `S68.SI`.
-- Deploy `index.html` as a Hugging Face **Static** Space. GitHub remains the source repository and can host optional server-side workflows.
-- Never put EODHD or Finnhub secret keys in this static page. Browser code is public. If scans later need those keys, add a server backend; Finnhub remains limited to quote endpoints, not historical candles.
+The selector offers **SMC**, **ORB**, **KRM**, and **ICT**. For XAUT-USD and XAGX-USD, one shared API history response loads both 15-minute series; one Yahoo Finance WebSocket connection then streams both symbols. Ticks update the active candle in the chart and the selected rule set calculates levels from completed bars. Switching strategies does not fetch market data again.
+
+- The backend uses Yahoo Finance Chart for recent 15-minute history and yfinance `AsyncWebSocket` to relay live prices.
+- ORB uses the 09:30 New York 15-minute opening range, with 1R/2R scenario targets.
+- SMC, KRM, and ICT use explicit rule-based sweep, structure-break, displacement, and fair-value-gap conditions. KRM applies a 3R minimum gate. ICT is session-gated and does not assume SMT confirmation between the tokenized symbols.
+- Stops add a 0.2 ATR buffer for XAUT-USD or 0.3 ATR for XAGX-USD. If Yahoo supplies no bid/ask, the interface labels the buffer ATR-only.
+- Stale/disconnected streams suppress the scenario levels. A new confirmed scenario pulses once; reduced-motion preferences are respected.
+- XAUT-USD and XAGX-USD are tokenized assets, not spot XAU/USD or XAG/USD. The scenarios are research references and can differ from spot-metal behavior.
+
+## Deploy the live backend
+
+1. Deploy this repository using its `render.yaml` Blueprint. It creates a separate free Render service called `analyzer-live-api`; it does not reuse the Stockscanner service.
+2. The expected service URL is `https://analyzer-live-api.onrender.com`. If Render assigns a different URL, open the Static Space with `?api=https://YOUR-SERVICE.onrender.com`, or provide the `ANALYZER_API_URL` Space variable.
+3. Render Free services can sleep when idle. The browser sends a small WebSocket heartbeat while the live terminal is open; the first connection after an idle period may take time to wake.
+4. Verify `https://YOUR-SERVICE.onrender.com/health`, then open the Space, select XAUT-USD or XAGX-USD, and scan. The connection indicator should show `LIVE - YAHOO WS`.
+
+## Local preview
+
+Run `python -m http.server 8000` from this folder and open `http://localhost:8000`. Set `?api=https://YOUR-SERVICE.onrender.com` after deploying the backend. The static page alone cannot run Python/yfinance or create the Yahoo WebSocket connection.
+
+Yahoo Finance and yfinance are third-party sources. Data availability, delays, history and live updates depend on their service and symbol coverage. TradingView Lightweight Charts is used for chart rendering and linked attribution is shown in the page.

@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: analyzer-live-api
+    runtime: python
+    plan: free
+    buildCommand: pip install -r api/requirements.txt
+    startCommand: uvicorn api.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: ALLOWED_ORIGINS
+        value: https://marthandan77-analyzer.static.hf.space,https://marthandan77-analyzer.hf.space,http://localhost:8000,http://127.0.0.1:8000
