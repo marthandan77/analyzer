@@ -6,41 +6,37 @@ colorTo: indigo
 sdk: static
 app_file: index.html
 pinned: false
-short_description: Global stock range forecasts with automated data routing
+short_description: Three next-session range models for global tickers
 ---
 
-# Volatility Quantile Analyzer
+# Universal Stock Analyzer
 
-The HF Static Space serves a Gradio Lite results page. A GitHub Actions workflow fetches a requested ticker, trains the daily quantile model, and publishes a compact forecast snapshot to `data/latest.json`.
+The HF Static Space provides a ticker field, history-range selector, and scan button. One daily Yahoo Finance Chart response feeds all three models. The page caches the response in the browser for 15 minutes to avoid duplicate calls.
 
-## Provider routing
+## The three forecast cards
 
-- Yahoo Finance through `yfinance` supplies the maximum available daily history. The collector requests it once per scan and validates timestamps and OHLCV values.
-- EODHD is called only if Yahoo returns fewer than 252 valid daily bars. Its free tier provides global end-of-day data with one year of history and a 20-call daily quota. Use `SYMBOL.EXCHANGE` in the optional workflow input when fallback symbol mapping cannot be inferred.
-- Finnhub is called only for its current US quote endpoint. It does not supply candles, historical features, or model-training data. The optional quote symbol can be entered in the workflow input.
-- Google Finance is not called. Google Sheets' `GOOGLEFINANCE` function is not a supported automated historical-data API for this Python workflow.
+1. **GKYZ + Quantile ML** — the specified overnight/intraday GKYZ-style variance at 1, 5, and 20 sessions feeds P15/P50/P85 gradient-boosting regressors for next-session high-low range percentage.
+2. **ATR Quantile** — Wilder ATR(14), calibrated by historical high-low-to-prior-ATR quantiles.
+3. **GARCH(1,1)** — conditional close-return volatility, scaled by empirical high-low range ratios.
 
-Provider keys are read only by the GitHub Actions runner through repository secrets. Never put them in `index.html` or HF Static Space variables.
+Each card shows P15/P50/P85 low-high illustrations, forecast width, and calculation diagnostics. The models forecast range width, not direction, so the displayed price bands are symmetric around the latest close.
 
-## Run a ticker scan
+## Scan behavior
 
-1. In GitHub, open **Actions → Scan ticker and build forecast → Run workflow**.
-2. Enter a Yahoo Finance ticker (examples: `AAPL`, `7203.T`, `BMW.DE`).
-3. If EODHD fallback is needed for a non-US ticker, enter its EODHD `SYMBOL.EXCHANGE` form. Optionally enter a Finnhub US quote symbol.
-4. The workflow writes the forecast to `data/latest.json` and commits the snapshot.
-5. Open the HF Static Space and refresh the results page.
+- Enter a Yahoo-compatible ticker such as `AAPL`, `7203.T`, or `BMW.DE`.
+- Select `1y`, `2y`, `5y`, `10y`, or maximum available history.
+- Press **SCAN TICKER**. The page fetches one daily OHLCV history and calculates all three cards from the same completed-bar snapshot.
+- Browser fetches use `corsproxy.io` with `allorigins.win` as fallback. The ticker and request pass through that proxy. Data availability and ticker support depend on Yahoo Finance.
 
-GitHub credentials are not exposed to the browser. For that reason, the Static Space cannot dispatch the GitHub workflow directly. A public, one-click arbitrary-ticker scan requires a server-side app/backend rather than a Static Space.
+The in-page static scan does not expose API keys. It uses Yahoo's chart feed directly from the browser rather than running the `yfinance` Python package in Pyodide. Google Finance has no supported programmatic historical-data interface for this flow.
 
-## Required GitHub secrets
+## GitHub workflow keys
+
+The optional GitHub Actions workflow remains available for server-side scans. Its EODHD and Finnhub secrets are used only by that workflow. They do not power the Static page's scan button. The Static page cannot safely send those secrets or trigger a credentialed GitHub workflow from the browser. A scan that must call EODHD or Finnhub needs a server-side app/backend.
+
+Required repository secrets for the optional workflow:
 
 - `EODHD_API_KEY`
 - `FINNHUB_API_KEY`
 
-The scan still works without either secret when Yahoo provides enough valid daily history. EODHD is skipped if its key is absent. Finnhub is skipped if its key or quote symbol is absent.
-
-## Forecast method
-
-The daily model uses the supplied GKYZ-style daily variance features (`gkyz_1d`, `gkyz_5d`, `gkyz_20d`) and fits P15, P50, and P85 gradient-boosting quantile regressors to the next-session high-low percentage range. Results include a chronological holdout MAE, pinball losses, and empirical quantile coverage.
-
-The model predicts range width, not direction. Displayed low/high values are symmetric illustrations around the latest close. Provider and bar coverage are reported with each result. This initial pipeline does not yet calculate intraday BPV, diurnal weights, or OU half-life.
+Finnhub is used only for the current US quote endpoint in that workflow, never for historical candles or model training.
