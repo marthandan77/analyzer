@@ -6,7 +6,7 @@ colorTo: indigo
 sdk: static
 app_file: index.html
 pinned: false
-short_description: Global ticker range models and live XAUT/XAGX strategy scenarios
+short_description: Daily range models with live XAUT/XAGX scenarios
 ---
 
 # Universal Stock Analyzer
