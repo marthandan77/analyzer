@@ -39,7 +39,8 @@ numpy
 pandas
 scikit-learn
 scipy
-typing_extensions>=4.15.0
+typing_extensions>=4.16.0
+anyio<4.12
         </gradio-requirements>
         <gradio-file name="app.py" entrypoint>
 import asyncio
@@ -47,11 +48,14 @@ import html
 import json
 import math
 import time
+import sys
 from datetime import datetime, timezone
 from urllib.parse import quote
 
 import micropip
-await micropip.install("typing_extensions>=4.15.0")
+await micropip.install(["typing_extensions>=4.16.0", "anyio<4.12"])
+sys.modules.pop("typing_extensions", None)
+sys.modules.pop("anyio", None)
 
 import numpy as np
 import pandas as pd
