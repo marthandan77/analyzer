@@ -9,7 +9,8 @@
     api: null, chart: null, candles: null, bars: {}, metadata: {}, socket: null,
     ticker: null, mode: null, sources: {}, connected: false, ping: null, staleTimer: null,
     lastBucket: 0, lastPrice: null, lastTickAt: 0, lastQuoteAt: 0, hasInitialLive: false,
-    spread: null, priceLines: [], plans: {}, journal: loadJournal(), reconnect: 0,
+    spread: null, priceLines: [], quoteLine: null, plans: {}, journal: loadJournal(), reconnect: 0,
+    lastMessageKind: "", lastMessageVenue: "", liveClockTimer: null,
     stopped: false, historySync: null
   };
   const fmt = (v, digits = 4) => Number.isFinite(v) ? v.toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits }) : "-";
@@ -43,9 +44,25 @@
     if (body) body.innerHTML = rows;
   }
   function liveAgeLabel() {
-    if (!state.lastTickAt && !state.lastQuoteAt) return "WAITING FOR PRICE";
-    const age = Math.floor((Date.now() - Math.max(state.lastTickAt, state.lastQuoteAt)) / 1000);
-    return age < 5 ? "LIVE" : age < 60 ? `DELAY ${age}s` : `STALE ${Math.floor(age / 60)}m`;
+    const latest = Math.max(state.lastTickAt, state.lastQuoteAt);
+    if (!latest) return "WAITING FOR LIVE MESSAGE";
+    const age = Math.max(0, Math.floor((Date.now() - latest) / 1000));
+    if (age < 5) return "UPDATED JUST NOW";
+    if (age < 60) return `UPDATED ${age}s AGO`;
+    if (age < 180) return `QUIET ${age}s`;
+    return `STALE ${Math.floor(age / 60)}m`;
+  }
+  function refreshLiveClock() {
+    const stamp = $("liveTime");
+    if (stamp) stamp.textContent = state.lastMessageKind ? `${state.lastMessageKind} - ${state.lastMessageVenue || "VENUE"} - ${liveAgeLabel()}` : liveAgeLabel();
+  }
+  function updateQuoteLine(price) {
+    if (!state.candles || !Number.isFinite(price)) return;
+    if (state.quoteLine) state.candles.removePriceLine(state.quoteLine);
+    state.quoteLine = state.candles.createPriceLine({ price, color: "#ffc45c", lineWidth: 2, lineStyle: 2, axisLabelVisible: true, title: "LIVE BBO MID" });
+  }
+  function restoreSocketLabel() {
+    if (["Kraken Spot", "XT Spot"].every(name => state.sources[name] === "connected")) setSocket("LIVE - KRAKEN + XT", "ok");
   }
   function atr(bars, n = 14) {
     if (bars.length < n + 1) return NaN;
@@ -369,16 +386,16 @@
       if(m.type==="ready"){state.sources={};setSocket("CONNECTING VENUES");return;}
       if(m.type==="source"){updateSources(m.source,m.status);if(Object.values(state.sources).filter(x=>x==="connected").length===2&&state.dataGap)syncHistory();return;}
       if(m.type==="quote"){
-        if(m.symbol===state.ticker){state.lastQuoteAt=Date.now();state.lastPrice=m.price;state.spread=Number.isFinite(m.spread)?m.spread:null;$("livePrice").textContent=`${m.symbol} - ${fmt(m.price)} ${m.currency}`;$("liveTime").textContent=`QUOTE - ${m.exchange} - ${liveAgeLabel()}`;}
+        if(m.symbol===state.ticker){state.lastQuoteAt=Date.now();state.lastPrice=m.price;state.lastMessageKind="BBO MID";state.lastMessageVenue=m.exchange||"KRAKEN";state.spread=Number.isFinite(m.spread)?m.spread:null;restoreSocketLabel();$("livePrice").textContent=`${m.symbol} - ${fmt(m.price)} ${m.currency}`;updateQuoteLine(Number(m.price));refreshLiveClock();}
         return;
       }
       if(m.type!=="tick")return;
       const symbol=String(m.symbol||"").toUpperCase();
       if(!ALLOWED.has(symbol)||!Number.isFinite(Number(m.price))||!Number.isFinite(Number(m.time)))return;
-      if(m.kind==="trade"&&symbol===state.ticker){state.lastTickAt=Date.now();state.currentPrice=Number(m.price);}
+      if(m.kind==="trade"&&symbol===state.ticker){state.lastTickAt=Date.now();state.currentPrice=Number(m.price);state.lastMessageKind="TRADE";state.lastMessageVenue=m.exchange||"VENUE";restoreSocketLabel();}
       if(m.spread!=null&&symbol===state.ticker)state.spread=Number(m.spread);
       upsertCandle({...m,symbol,price:Number(m.price),volume:Number(m.volume)||0});
-      if(symbol===state.ticker){$("livePrice").textContent=`${symbol} - ${fmt(m.price)} ${m.currency||"USDT"}`;$("liveTime").textContent=`${m.kind==="trade"?"TRADE":"PRICE"} - ${m.exchange||"VENUE"} - ${liveAgeLabel()}`;const bucket=Math.floor(m.time/900);if(m.kind==="trade"&&(!state.hasInitialLive||bucket>state.lastBucket)){state.hasInitialLive=true;state.lastBucket=bucket;calculateAll(true);}}
+      if(symbol===state.ticker){$("livePrice").textContent=`${symbol} - ${fmt(m.price)} ${m.currency||"USDT"}`;refreshLiveClock();const bucket=Math.floor(m.time/900);if(m.kind==="trade"&&(!state.hasInitialLive||bucket>state.lastBucket)){state.hasInitialLive=true;state.lastBucket=bucket;calculateAll(true);}}
     };
     ws.onclose=()=>{if(ws!==state.socket)return;clearInterval(state.ping);state.connected=false;state.lastTickAt=0;state.hasInitialLive=false;setSocket("RECONNECTING","bad");calculateAll();if(!state.stopped){const delay=Math.min(30000,1500*2**state.reconnect++);setTimeout(()=>{if(!state.stopped)connect();},delay);}};
     ws.onerror=()=>setSocket("CONNECTION ERROR","bad");
@@ -391,9 +408,11 @@
     $("signalTitle").textContent = "Fetching live strategy history";
     $("signalNote").textContent = "The live strategy scan runs separately from the universal ticker forecast.";
     state.stopped=true;const old=state.socket;state.socket=null;if(old)old.close();clearInterval(state.ping);state.connected=false;state.stopped=false;
-    state.ticker=ticker.toUpperCase();state.mode=mode;state.bars={};state.plans={};state.sources={};state.lastTickAt=0;state.lastQuoteAt=0;state.spread=null;state.dataGap=false;state.hasInitialLive=false;
-    if(state.staleTimer)clearInterval(state.staleTimer);
-    state.staleTimer=setInterval(()=>{if(state.lastTickAt&&Date.now()-state.lastTickAt>180000){setSocket("PRICE FEED STALE","bad");calculateAll();}},15000);
+    state.ticker=ticker.toUpperCase();state.mode=mode;state.bars={};state.plans={};state.sources={};state.lastTickAt=0;state.lastQuoteAt=0;state.spread=null;state.lastMessageKind="";state.lastMessageVenue="";state.dataGap=false;state.hasInitialLive=false;
+    if(state.quoteLine&&state.candles){state.candles.removePriceLine(state.quoteLine);state.quoteLine=null;}
+    if(state.staleTimer)clearInterval(state.staleTimer);if(state.liveClockTimer)clearInterval(state.liveClockTimer);
+    state.liveClockTimer=setInterval(refreshLiveClock,1000);
+    state.staleTimer=setInterval(()=>{const latest=Math.max(state.lastTickAt,state.lastQuoteAt);if(latest&&Date.now()-latest>180000){setSocket("FEED QUIET","bad");calculateAll();}},15000);
     initChart();
     if(!ALLOWED.has(state.ticker)){if(state.candles)state.candles.setData([]);renderSignal({state:"SYMBOL REQUIRED",wait:"Choose XAUT-USD or XAGX-USD for strategy calculations."});if(button){button.disabled=false;button.textContent="SCAN STRATEGY";}return;}
     const param=new URLSearchParams(location.search).get("api"),hf=window.huggingface?.variables?.ANALYZER_API_URL;

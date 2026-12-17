@@ -222,7 +222,7 @@ async def market_stream(browser: WebSocket):
                             if channel == "ticker":
                                 bid, ask = item.get("bid"), item.get("ask")
                                 spread = float(ask) - float(bid) if bid is not None and ask is not None else None
-                                price = item.get("last") or ((float(bid) + float(ask)) / 2 if bid is not None and ask is not None else None)
+                                price = ((float(bid) + float(ask)) / 2) if bid is not None and ask is not None else item.get("last")
                                 await relay("XAUT-USD", price, stamp, 0, "Kraken Spot", "USD", spread, "quote")
                             elif channel == "trade":
                                 await relay("XAUT-USD", item.get("price"), stamp, item.get("qty"), "Kraken Spot", "USD", None, "trade")
