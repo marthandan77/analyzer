@@ -160,14 +160,24 @@
     const now = Math.floor(Date.now() / 1000);
     return (state.bars[symbol] || []).filter(b => b.time + 900 <= now);
   }
-  function barIntegrity(bars) {
+  function isExpectedMarketBreak(previous, next, symbol) {
+    if (symbol !== "XAGX-USD") return false;
+    const prior = zoned(previous.time, "America/New_York"), following = zoned(next.time, "America/New_York");
+    const priorMinute = Number(prior.hour) * 60 + Number(prior.minute), nextMinute = Number(following.hour) * 60 + Number(following.minute);
+    if (priorMinute !== 16 * 60 + 45 || nextMinute !== 18 * 60) return false;
+    const priorDay = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", weekday: "short" }).format(new Date(previous.time * 1000));
+    const nextDay = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", weekday: "short" }).format(new Date(next.time * 1000));
+    if (["Mon", "Tue", "Wed", "Thu"].includes(priorDay)) return prior.year === following.year && prior.month === following.month && prior.day === following.day;
+    return priorDay === "Fri" && nextDay === "Sun";
+  }
+  function barIntegrity(bars, symbol) {
     if (bars.length < 70) return { ok: false, reason: `Need 70 completed candles. Have ${bars.length}.` };
     const gaps = [];
     for (let i = 1; i < bars.length; i++) {
       const delta = bars[i].time - bars[i - 1].time;
-      if (delta > 900 && bars[i].time > Date.now() / 1000 - 6 * 86400) gaps.push(delta);
+      if (delta > 900 && bars[i].time > Date.now() / 1000 - 6 * 86400 && !isExpectedMarketBreak(bars[i - 1], bars[i], symbol)) gaps.push(delta);
     }
-    if (gaps.length) return { ok: false, reason: `Recent feed has ${gaps.length} missing interval(s). History is recovering.` };
+    if (gaps.length) return { ok: false, reason: `Recent history has ${gaps.length} unexplained candle gap(s). Strategy signals are paused until the feed is checked.` };
     return { ok: true, reason: "" };
   }
   function findPattern(mode, bars, symbol) {
@@ -341,7 +351,7 @@
     state.lastSignal[mode] = signalKey;
   }
   function evaluateMode(mode, bars, symbol) {
-    const integrity = barIntegrity(bars);
+    const integrity = barIntegrity(bars, symbol);
     if (!state.connected) return { state: "CONNECTING", wait: "Connecting to the selected asset feed." };
     if (!integrity.ok) return { state: "DATA CHECK", wait: integrity.reason };
     if (!state.lastTickAt) return { state: "WAITING FOR TRADE", wait: "History loaded. Waiting for the first live exchange trade before evaluating this strategy." };
