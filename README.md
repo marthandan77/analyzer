@@ -35,7 +35,7 @@ The selector offers **SMC**, **ORB**, **KRM**, and **ICT**. For XAUT-USD and XAG
 ## Deploy the live backend
 
 1. Deploy this repository using its `render.yaml` Blueprint. It creates a separate free Render service called `analyzer-live-api`; it does not reuse the Stockscanner service.
-2. The expected service URL is `https://analyzer-live-api.onrender.com`. If Render assigns a different URL, open the Static Space with `?api=https://YOUR-SERVICE.onrender.com`, or provide the `ANALYZER_API_URL` Space variable.
+2. The expected service URL is `https://analyzer-live-api.onrender.com`. If Render assigns a different URL, open the Static Space with `?api=https://YOUR-SERVICE.onrender.com`, or provide the `ANALYZER_API_URL` browser value if your Space wrapper exposes variables.
 3. Render Free services can sleep when idle. The browser sends a small WebSocket heartbeat while the live terminal is open; the first connection after an idle period may take time to wake.
 4. Verify `https://YOUR-SERVICE.onrender.com/health`, then open the Space, select XAUT-USD or XAGX-USD, and scan. The connection indicator should show `LIVE - YAHOO WS`.
 
