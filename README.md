@@ -13,6 +13,8 @@ short_description: Three next-session range models for global tickers
 
 The HF Static Space provides a ticker field, history-range selector, and scan button. One daily Yahoo Finance Chart response feeds all three models. The page caches the response in the browser for 15 minutes to avoid duplicate calls.
 
+The page loads Gradio Lite from the maintainer-patched build that pins a Pyodide-compatible `huggingface-hub`, avoiding a known dependency-resolution failure in the unpatched jsDelivr build.
+
 ## The three forecast cards
 
 1. **GKYZ + Quantile ML** — the specified overnight/intraday GKYZ-style variance at 1, 5, and 20 sessions feeds P15/P50/P85 gradient-boosting regressors for next-session high-low range percentage.
