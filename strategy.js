@@ -74,19 +74,22 @@
     }
     return [...days.values()].sort((a, b) => a.key.localeCompare(b.key));
   }
-  function dayLiquidity(bars) {
+  function dayLiquidity(bars, targetTime = bars.at(-1)?.time) {
     const days = sessionMap(bars);
-    const prev = days.at(-2), cur = days.at(-1);
+    const target = targetTime ? zoned(targetTime, "Asia/Singapore") : null;
+    const targetDate = target ? `${target.year}-${target.month}-${target.day}` : days.at(-1)?.date;
+    const cur = days.find(day => day.date === targetDate) || { date: targetDate, bars: [], asian: [], london: [] };
+    const prev = days.filter(day => day.date < targetDate).at(-1);
     const levels = [];
     if (prev?.bars.length) {
       levels.push({ name: "PDH", price: Math.max(...prev.bars.map(b => b.high)), side: "SHORT" });
       levels.push({ name: "PDL", price: Math.min(...prev.bars.map(b => b.low)), side: "LONG" });
     }
-    if (cur?.asian.length) {
+    if (cur.asian.length) {
       levels.push({ name: "ASIAN HIGH", price: Math.max(...cur.asian.map(b => b.high)), side: "SHORT" });
       levels.push({ name: "ASIAN LOW", price: Math.min(...cur.asian.map(b => b.low)), side: "LONG" });
     }
-    if (cur?.london.length) {
+    if (cur.london.length) {
       levels.push({ name: "LONDON HIGH", price: Math.max(...cur.london.map(b => b.high)), side: "SHORT" });
       levels.push({ name: "LONDON LOW", price: Math.min(...cur.london.map(b => b.low)), side: "LONG" });
     }
@@ -122,18 +125,21 @@
   function findPattern(mode, bars, symbol) {
     const min = mode === "SMC" ? 60 : 100, volatility = atr(bars);
     if (!Number.isFinite(volatility) || bars.length < min) return { wait: `Need ${min} completed candles for ${mode}.` };
-    const end = bars.length - 1, swingsFound = swings(bars), liquidity = dayLiquidity(bars);
+    const end = bars.length - 1, swingsFound = swings(bars);
     const searchFrom = Math.max(35, end - 18);
     for (let si = end - 8; si >= searchFrom; si--) {
       const sweep = bars[si], prior = bars.slice(Math.max(0, si - (mode === "ICT" ? 60 : 30)), si);
       if (prior.length < 20) continue;
       const poolHi = Math.max(...prior.map(b => b.high)), poolLo = Math.min(...prior.map(b => b.low));
+      const sweepLiquidity = dayLiquidity(bars.slice(0, si), sweep.time);
       let side = sweep.low < poolLo && sweep.close > poolLo ? "LONG" : sweep.high > poolHi && sweep.close < poolHi ? "SHORT" : null;
       let sweptLevel = side === "LONG" ? poolLo : poolHi, sweptName = side ? "RECENT SWING POOL" : "";
       if (mode === "ICT") {
-        const matching = liquidity.levels.filter(x => x.side === side && (side === "LONG" ? sweep.low < x.price && sweep.close > x.price : sweep.high > x.price && sweep.close < x.price));
-        if (matching.length) { sweptLevel = matching[0].price; sweptName = matching[0].name; }
-        else if (!side || !(side === "LONG" ? sweep.low < poolLo && sweep.close > poolLo : sweep.high > poolHi && sweep.close < poolHi)) continue;
+        const matching = sweepLiquidity.levels.filter(x => x.side === "LONG" ? sweep.low < x.price && sweep.close > x.price : sweep.high > x.price && sweep.close < x.price);
+        if (!matching.length) continue;
+        side = matching[0].side;
+        sweptLevel = matching[0].price;
+        sweptName = matching[0].name;
       }
       if (!side) continue;
       const sweepExtreme = side === "LONG" ? sweep.low : sweep.high;
@@ -153,8 +159,13 @@
         if (mode === "ICT") {
           const ny = zoned(c.time, "America/New_York"), london = zoned(c.time, "Europe/London");
           const nyMinute = Number(ny.hour) * 60 + Number(ny.minute), lonMinute = Number(london.hour) * 60 + Number(london.minute);
-          if (!((nyMinute >= 510 && nyMinute < 690) || (lonMinute >= 480 && lonMinute < 660))) return { wait: "ICT setup outside the London or New York kill zone." };
+          const sweepNY = zoned(sweep.time, "America/New_York"), sweepLondon = zoned(sweep.time, "Europe/London");
+          const sweepNYMinute = Number(sweepNY.hour) * 60 + Number(sweepNY.minute), sweepLondonMinute = Number(sweepLondon.hour) * 60 + Number(sweepLondon.minute);
+          const confirmActive = (nyMinute >= 510 && nyMinute < 690) || (lonMinute >= 480 && lonMinute < 660);
+          const sweepActive = (sweepNYMinute >= 510 && sweepNYMinute < 690) || (sweepLondonMinute >= 480 && sweepLondonMinute < 660);
+          if (!confirmActive || !sweepActive) return { wait: "ICT sweep and displacement must both occur in the London or New York kill zone." };
         }
+        const targetLiquidity = dayLiquidity(bars.slice(0, ci), c.time);
         const fvg = side === "LONG" ? { low: bars[ci - 2].high, high: c.low } : { low: c.high, high: bars[ci - 2].low };
         const entry = (fvg.low + fvg.high) / 2;
         const buffer = volatility * (symbol === "XAGX-USD" ? 0.3 : 0.2) + (symbol === "XAUT-USD" ? state.spread || 0 : 0);
@@ -162,6 +173,7 @@
         const direction = side === "LONG" ? 1 : -1;
         const external = swings(bars.slice(Math.max(0, ci - 120), ci));
         const targetCandidates = external.filter(x => x.type === (side === "LONG" ? "HIGH" : "LOW") && (side === "LONG" ? x.price > entry : x.price < entry)).map(x => x.price);
+        if (mode === "ICT" || mode === "KRM") targetCandidates.push(...targetLiquidity.levels.filter(x => x.side === (side === "LONG" ? "SHORT" : "LONG") && (side === "LONG" ? x.price > entry : x.price < entry)).map(x => x.price));
         const liquidityTarget = side === "LONG" ? Math.min(...targetCandidates, Infinity) : Math.max(...targetCandidates, -Infinity);
         const risk = Math.abs(entry - stop);
         const targetR = Number.isFinite(liquidityTarget) && risk > 0 ? direction * (liquidityTarget - entry) / risk : 0;
@@ -182,7 +194,7 @@
           `Entry is the FVG midpoint. ATR buffer is ${symbol === "XAGX-USD" ? "0.3" : "0.2"} plus available spread.`,
           mode === "ICT" ? smt : `${mode} rule set applied independently.`
         ];
-        return { id: `${symbol}|${mode}|${c.time}`, mode, symbol, side, state: "PENDING ENTRY", entry, stop, tp1, tp2, targetR, confirmTime: c.time, confirmIndex: ci, expiresAfter: 6, note: mode === "KRM" ? "KRM reversal: sweep, MSS, displacement and FVG midpoint." : mode === "ICT" ? `ICT liquidity reversal in an active kill zone. ${smt}` : "SMC structure reversal with confirmed swing break and imbalance.", reasons: checks, levels: liquidity.levels, invalidation: sweepExtreme, currency: state.metadata[symbol]?.currency || "USD" };
+        return { id: `${symbol}|${mode}|${c.time}`, mode, symbol, side, state: "PENDING ENTRY", entry, stop, tp1, tp2, targetR, confirmTime: c.time, confirmIndex: ci, expiresAfter: 6, note: mode === "KRM" ? "KRM reversal: sweep, MSS, displacement and FVG midpoint." : mode === "ICT" ? `ICT liquidity reversal in an active kill zone. ${smt}` : "SMC structure reversal with confirmed swing break and imbalance.", reasons: checks, levels: targetLiquidity.levels, invalidation: sweepExtreme, currency: state.metadata[symbol]?.currency || "USD" };
       }
     }
     return { wait: mode === "ICT" ? "Waiting for PDH, PDL or Asian liquidity sweep in a kill zone." : "Waiting for sweep, confirmed structure shift, directional body displacement and FVG." };
