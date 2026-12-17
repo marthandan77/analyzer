@@ -275,7 +275,7 @@
     $("signalLevels").replaceChildren();
     for (const [label,value] of fields) { const box=document.createElement("div"), title=document.createElement("span"), text=document.createElement("strong");box.className="level";title.textContent=label;text.textContent=typeof value==="number"?fmt(value):String(value);box.append(title,text);$("signalLevels").append(box); }
     renderReasons(plan?.reasons || []);
-    const key = shown?.id || "";
+    const key = shown ? `${shown.id}|${shown.state}` : "";
     if (tickFresh && key && key !== state.lastSignal && !matchMedia("(prefers-reduced-motion: reduce)").matches) { card.classList.add("flash");setTimeout(()=>card.classList.remove("flash"),1200); }
     state.lastSignal = key;
     if (state.candles) { for (const line of state.priceLines) state.candles.removePriceLine(line);state.priceLines=[];if(shown){for(const [price,color,title] of [[shown.entry,"#dbe6f4","ENTRY"],[shown.stop,"#ff526d","SL"],[shown.tp1,"#00e5a0","TP1"],[shown.tp2,"#22d3ee","TP2"]])state.priceLines.push(state.candles.createPriceLine({price,color,lineWidth:1,lineStyle:2,axisLabelVisible:true,title}));} }
