@@ -11,7 +11,7 @@ short_description: Daily range models with live XAUT/XAGX scenarios
 
 # Universal Stock Analyzer
 
-Browser based research terminal with three daily range models and a separate live strategy panel for XAUT-USD and XAGX-USD. The strategy panel is display-only and never places orders.
+Browser based research terminal with three daily range models, live XAUT/XAGX strategy scenarios, and separate performance journals. It is display-only and never places orders.
 
 ## Daily range models
 
@@ -19,17 +19,17 @@ Browser based research terminal with three daily range models and a separate liv
 2. **ATR quantile** - Wilder ATR(14), calibrated against historical session range ratios.
 3. **GARCH(1,1)** - conditional close-return volatility calibrated against observed high-low ranges.
 
-Daily market history currently uses Yahoo Finance Chart through the browser relay and is cached locally for 15 minutes.
+Daily history uses Yahoo Finance Chart through the browser relay and is cached in memory for 15 minutes. The universal daily ticker is independent from the live asset selector. Forecast bands are asymmetric, using close-to-high upside and close-to-low downside quantiles. The quantile booster uses pinball-loss split scoring and chronological holdout metrics.
 
 ## Live strategy terminal
 
-The selector offers **SMC**, **ORB**, **KRM**, and **ICT**. For XAUT-USD and XAGX-USD, one shared API history response loads both 15-minute series; Kraken and XT WebSockets then stream both symbols from the same venues used for history. Ticks update the active candle in the chart and the selected rule set calculates levels from completed bars. Switching strategies does not fetch market data again.
+The terminal has Live, Forecast, Performance and System views. The selector offers **SMC**, **ORB**, **KRM**, and **ICT**. The engines evaluate the same completed candles independently. One shared API response loads both 15-minute series. Kraken trade messages update XAUT candles and volume. Kraken BBO quotes update quote and spread only. XT trade messages update XAGX candles. Reconnects synchronize history. Switching strategies does not fetch market data.
 
 - The backend uses public Kraken and XT market-data endpoints for history and WebSockets. No exchange API keys are needed.
 - ORB uses the 09:30 New York 15-minute opening range, with 1R/2R scenario targets.
-- SMC, KRM, and ICT use explicit rule-based sweep, structure-break, displacement, and fair-value-gap conditions. KRM applies a 3R minimum gate. ICT is session-gated and does not assume SMT confirmation between the tokenized symbols.
-- Stops add a 0.2 ATR buffer for XAUT-USD or 0.3 ATR for XAGX-USD. Venue trade streams do not include a quoted bid/ask here, so the interface labels the stop buffer ATR-only. Prices are quoted in USDT, which can differ slightly from USD.
-- Stale/disconnected streams suppress the scenario levels. A new confirmed scenario pulses once; reduced-motion preferences are respected.
+- SMC, KRM, and ICT use explicit rule-based sweep, structure-break, displacement, and fair-value-gap conditions. KRM applies a 3R minimum gate. ICT is gated to London and New York local-time sessions. SMT remains marked unavailable until synchronized cross-asset correlation is validated.
+- Stops add a 0.2 ATR buffer for XAUT-USD or 0.3 ATR for XAGX-USD. Kraken spread is included when available. XT spread is unavailable. Prices are quoted in USDT, which can differ slightly from USD.
+- Stale/disconnected streams suppress the scenario levels. Entries, exits and expiry are journaled from completed candles. A candle containing both entry and exit levels is marked ambiguous. Strategy and daily forecast journals persist in browser local storage. Daily MAE is scored against the next completed session when the ticker is scanned again. These are forward observations, not a strategy backtest.
 - XAUT-USD and XAGX-USD are tokenized assets, not spot XAU/USD or XAG/USD. The scenarios are research references and can differ from spot-metal behavior.
 
 ## Deploy the live backend
