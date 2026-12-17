@@ -6,39 +6,25 @@ colorTo: indigo
 sdk: static
 app_file: index.html
 pinned: false
-short_description: Three next-session range models for global tickers
+short_description: Three on-demand next-session range models for global tickers
 ---
 
 # Universal Stock Analyzer
 
-The HF Static Space provides a ticker field, history-range selector, and scan button. One daily Yahoo Finance Chart response feeds all three models. The page caches the response in the browser for 15 minutes to avoid duplicate calls.
+A browser-only static terminal. Enter a Yahoo Finance compatible ticker, choose the history range, and click **SCAN TICKER**. One daily Yahoo Finance Chart response feeds all three models. The browser caches that response for 15 minutes.
 
-The page loads Gradio Lite from the maintainer-patched build that pins a Pyodide-compatible `huggingface-hub`, avoiding a known dependency-resolution failure in the unpatched jsDelivr build.
+## Forecast models
 
-## The three forecast cards
+1. **GKYZ + quantile ML** — GKYZ-style daily volatility features (1, 5, and 20 sessions) feed three quantile gradient-boosting models for next-session high-low percentage range. Shows chronological holdout MAE and P15/P85 coverage.
+2. **ATR quantile** — Wilder ATR(14) scaled by quantiles of historical session range divided by prior ATR.
+3. **GARCH(1,1)** — conditional close-return volatility calibrated against historical high-low range ratios.
 
-1. **GKYZ + Quantile ML** — the specified overnight/intraday GKYZ-style variance at 1, 5, and 20 sessions feeds P15/P50/P85 gradient-boosting regressors for next-session high-low range percentage.
-2. **ATR Quantile** — Wilder ATR(14), calibrated by historical high-low-to-prior-ATR quantiles.
-3. **GARCH(1,1)** — conditional close-return volatility, scaled by empirical high-low range ratios.
+Every card reports P15/P50/P85 range-width estimates, rendered as low/high illustrations around the latest close. These models estimate range, not price direction, and their historical quantiles do not guarantee future outcomes.
 
-Each card shows P15/P50/P85 low-high illustrations, forecast width, and calculation diagnostics. The models forecast range width, not direction, so the displayed price bands are symmetric around the latest close.
+## Data and deployment
 
-## Scan behavior
-
-- Enter a Yahoo-compatible ticker such as `AAPL`, `7203.T`, or `BMW.DE`.
-- Select `1y`, `2y`, `5y`, `10y`, or maximum available history.
-- Press **SCAN TICKER**. The page fetches one daily OHLCV history and calculates all three cards from the same completed-bar snapshot.
-- Browser fetches use `corsproxy.io` with `allorigins.win` as fallback. The ticker and request pass through that proxy. Data availability and ticker support depend on Yahoo Finance.
-
-The in-page static scan does not expose API keys. It uses Yahoo's chart feed directly from the browser rather than running the `yfinance` Python package in Pyodide. Google Finance has no supported programmatic historical-data interface for this flow.
-
-## GitHub workflow keys
-
-The optional GitHub Actions workflow remains available for server-side scans. Its EODHD and Finnhub secrets are used only by that workflow. They do not power the Static page's scan button. The Static page cannot safely send those secrets or trigger a credentialed GitHub workflow from the browser. A scan that must call EODHD or Finnhub needs a server-side app/backend.
-
-Required repository secrets for the optional workflow:
-
-- `EODHD_API_KEY`
-- `FINNHUB_API_KEY`
-
-Finnhub is used only for the current US quote endpoint in that workflow, never for historical candles or model training.
+- The interface and calculations run in the visitor's browser. It uses no Gradio Lite or Python runtime.
+- Daily OHLCV is fetched from Yahoo Finance Chart through the `r.jina.ai` browser relay. Ticker coverage and history depend on Yahoo Finance and relay availability.
+- Ticker examples: `AAPL`, `SPY`, `7203.T`, `BMW.DE`, and `S68.SI`.
+- Deploy `index.html` as a Hugging Face **Static** Space. GitHub remains the source repository and can host optional server-side workflows.
+- Never put EODHD or Finnhub secret keys in this static page. Browser code is public. If scans later need those keys, add a server backend; Finnhub remains limited to quote endpoints, not historical candles.
