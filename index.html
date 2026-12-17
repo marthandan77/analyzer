@@ -39,6 +39,8 @@ numpy
 pandas
 scikit-learn
 scipy
+anyio==4.11.0
+typing_extensions==4.16.0
         </gradio-requirements>
         <gradio-file name="app.py" entrypoint>
 import asyncio
@@ -48,15 +50,6 @@ import math
 import time
 from datetime import datetime, timezone
 from urllib.parse import quote
-
-import typing_extensions
-if not hasattr(typing_extensions, "sentinel"):
-    class _CompatSentinel:
-        def __init__(self, name):
-            self.name = name
-        def __repr__(self):
-            return f"<{self.name}>"
-    typing_extensions.sentinel = _CompatSentinel
 
 import numpy as np
 import pandas as pd
