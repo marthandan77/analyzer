@@ -252,7 +252,7 @@ async def market_stream(browser: WebSocket):
         while True:
             try:
                 async with websockets.connect(uri, open_timeout=18, ping_interval=None, compression="deflate", max_size=1_000_000) as upstream:
-                    await upstream.send(json.dumps({"method": "subscribe", "params": ["trade@xagx_usdt"], "id": "analyzer-xagx"}))
+                    await upstream.send(json.dumps({"method": "subscribe", "params": ["trade@xagx_usdt", "depth@xagx_usdt,5"], "id": "analyzer-xagx"}))
                     delay = 1
                     while True:
                         try:
@@ -271,10 +271,21 @@ async def market_stream(browser: WebSocket):
                             if message.get("code") == 0:
                                 await send({"type": "source", "source": "XT Spot", "status": "connected"})
                             else:
-                                raise RuntimeError("XT rejected the XAGX trade subscription")
+                                raise RuntimeError("XT rejected the XAGX market-data subscription")
                         data = message.get("data") or {}
                         if message.get("topic") == "trade" and data.get("s") == "xagx_usdt":
                             await relay("XAGX-USD", data.get("p"), data.get("t"), data.get("q"), "XT Spot", "USDT")
+                        elif message.get("topic") == "depth" and data.get("s") == "xagx_usdt":
+                            bids, asks = data.get("b") or [], data.get("a") or []
+                            try:
+                                bid = float(bids[0][0])
+                                ask = float(asks[0][0])
+                            except (IndexError, TypeError, ValueError):
+                                continue
+                            if bid > 0 and ask >= bid:
+                                midpoint = (bid + ask) / 2
+                                spread = ask - bid
+                                await relay("XAGX-USD", midpoint, data.get("i"), 0, "XT Spot Order Book", "USDT", spread, "quote", bid, ask)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
