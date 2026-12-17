@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import os
@@ -8,16 +9,18 @@ import threading
 import time
 from datetime import datetime, timezone
 from typing import Any
-from urllib.parse import quote
 
 import requests
-import yfinance as yf
+import websockets
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
 LOG = logging.getLogger("analyzer.live")
 SYMBOLS = ("XAUT-USD", "XAGX-USD")
-CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{}"
+VENUES = {
+    "XAUT-USD": {"name": "Binance Spot", "symbol": "XAUTUSDT", "currency": "USDT"},
+    "XAGX-USD": {"name": "XT Spot", "symbol": "xagx_usdt", "currency": "USDT"},
+}
 HISTORY_TTL_SECONDS = 45
 HISTORY_CACHE: dict[str, Any] = {"at": 0.0, "value": None}
 HISTORY_LOCK = threading.Lock()
@@ -30,13 +33,8 @@ ORIGINS = {
     if origin.strip()
 }
 
-app = FastAPI(title="Analyzer Live Market API", version="1.0.0")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=sorted(ORIGINS),
-    allow_methods=["GET"],
-    allow_headers=["*"],
-)
+app = FastAPI(title="Analyzer Live Market API", version="1.1.0")
+app.add_middleware(CORSMiddleware, allow_origins=sorted(ORIGINS), allow_methods=["GET"], allow_headers=["*"])
 
 
 def _history_payload() -> dict[str, Any]:
@@ -45,24 +43,17 @@ def _history_payload() -> dict[str, Any]:
         cached = HISTORY_CACHE["value"]
         if cached is not None and now - HISTORY_CACHE["at"] < HISTORY_TTL_SECONDS:
             return cached
-
         symbols: dict[str, list[dict[str, Any]]] = {}
         metadata: dict[str, dict[str, Any]] = {}
         for symbol in SYMBOLS:
-            url = CHART_URL.format(quote(symbol, safe=""))
+            venue = VENUES[symbol]
             try:
-                response = requests.get(
-                    url,
-                    params={"range": "5d", "interval": "15m", "events": "div,splits"},
-                    headers={"User-Agent": "Mozilla/5.0 AnalyzerResearch/1.0"},
-                    timeout=18,
-                )
+                if symbol == "XAUT-USD":
+                    response = requests.get("https://api.binance.com/api/v3/klines", params={"symbol": venue["symbol"], "interval": "15m", "limit": 500}, timeout=18)
+                else:
+                    response = requests.get("https://sapi.xt.com/v4/public/kline", params={"symbol": venue["symbol"], "interval": "15m", "limit": 500}, timeout=18)
                 if response.status_code == 429:
-                    raise HTTPException(
-                        status_code=503,
-                        detail="Yahoo Finance is temporarily rate limiting intraday history. Try again later.",
-                        headers={"Retry-After": "60"},
-                    )
+                    raise HTTPException(status_code=503, detail=f"{venue['name']} is temporarily rate limiting intraday history. Try again later.", headers={"Retry-After": "60"})
                 response.raise_for_status()
                 payload = response.json()
             except HTTPException:
@@ -70,58 +61,37 @@ def _history_payload() -> dict[str, Any]:
             except requests.RequestException as exc:
                 raise HTTPException(status_code=502, detail=f"Intraday history fetch failed for {symbol}: {exc}") from exc
             except ValueError as exc:
-                raise HTTPException(status_code=502, detail=f"Yahoo returned invalid chart JSON for {symbol}.") from exc
-
-            error = (payload.get("chart") or {}).get("error")
-            result_list = (payload.get("chart") or {}).get("result") or []
-            if error or not result_list:
-                message = (error or {}).get("description") or f"No 15-minute bars were returned for {symbol}."
-                raise HTTPException(status_code=503, detail=f"{symbol}: {message}")
-
-            result = result_list[0]
-            timestamps = result.get("timestamp") or []
-            quote_data = ((result.get("indicators") or {}).get("quote") or [{}])[0]
+                raise HTTPException(status_code=502, detail=f"{venue['name']} returned invalid history JSON for {symbol}.") from exc
+            if symbol == "XAUT-USD":
+                if not isinstance(payload, list):
+                    raise HTTPException(status_code=503, detail=f"No 15-minute bars were returned for {symbol}.")
+                values_list = [{"time": row[0], "open": row[1], "high": row[2], "low": row[3], "close": row[4], "volume": row[5]} for row in payload if isinstance(row, list) and len(row) >= 6]
+            else:
+                if payload.get("rc") != 0 or not isinstance(payload.get("result"), list):
+                    raise HTTPException(status_code=503, detail=f"{venue['name']} has no 15-minute bars for {symbol}.")
+                values_list = [{"time": row.get("t"), "open": row.get("o"), "high": row.get("h"), "low": row.get("l"), "close": row.get("c"), "volume": row.get("q")} for row in payload["result"] if isinstance(row, dict)]
             rows = []
-            for index, stamp in enumerate(timestamps):
-                values = {name: (quote_data.get(name) or [None] * len(timestamps))[index]
-                          for name in ("open", "high", "low", "close", "volume")}
+            for values in values_list:
                 try:
+                    stamp = int(values["time"])
+                    if stamp > 10_000_000_000:
+                        stamp //= 1000
                     o, h, l, c = (float(values[name]) for name in ("open", "high", "low", "close"))
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, KeyError):
                     continue
-                if not all(math.isfinite(value) and value > 0 for value in (o, h, l, c)):
-                    continue
-                if h < max(o, c, l) or l > min(o, c, h):
+                if not all(math.isfinite(value) and value > 0 for value in (o, h, l, c)) or h < max(o, c, l) or l > min(o, c, h):
                     continue
                 try:
-                    volume = max(0, int(values["volume"] or 0))
+                    volume = max(0, int(float(values["volume"] or 0)))
                 except (TypeError, ValueError):
                     volume = 0
-                rows.append({"time": int(stamp), "open": o, "high": h, "low": l,
-                             "close": c, "volume": volume})
+                rows.append({"time": stamp, "open": o, "high": h, "low": l, "close": c, "volume": volume})
+            rows.sort(key=lambda row: row["time"])
             if len(rows) < 64:
-                raise HTTPException(
-                    status_code=503,
-                    detail=f"Only {len(rows)} valid 15-minute bars are available for {symbol}; signal calculations need more history.",
-                )
+                raise HTTPException(status_code=503, detail=f"Only {len(rows)} valid 15-minute bars are available for {symbol}; signal calculations need more history.")
             symbols[symbol] = rows
-            meta = result.get("meta") or {}
-            metadata[symbol] = {
-                "currency": meta.get("currency", "USD"),
-                "exchange_timezone": meta.get("exchangeTimezoneName", "UTC"),
-                "instrument_name": meta.get("longName") or meta.get("shortName") or symbol,
-                "last_bar_time": rows[-1]["time"],
-            }
-
-        value = {
-            "status": "ok",
-            "source": "Yahoo Finance Chart",
-            "interval": "15m",
-            "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "symbols": symbols,
-            "metadata": metadata,
-            "spread_available": False,
-        }
+            metadata[symbol] = {"currency": venue["currency"], "exchange_timezone": "UTC", "exchange": venue["name"], "venue_symbol": venue["symbol"], "instrument_name": symbol, "last_bar_time": rows[-1]["time"]}
+        value = {"status": "ok", "source": "Binance Spot (XAUT/USDT) + XT Spot (XAGX/USDT)", "interval": "15m", "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "symbols": symbols, "metadata": metadata, "spread_available": False}
         HISTORY_CACHE["at"] = time.monotonic()
         HISTORY_CACHE["value"] = value
         return value
@@ -139,82 +109,110 @@ def health():
 
 @app.get("/api/v1/history")
 def history():
-    """Return one cached 15-minute snapshot for both supported instruments."""
+    """Return one cached, venue-matched 15-minute snapshot for both assets."""
     return _history_payload()
 
 
 @app.websocket("/ws/v1/market")
 async def market_stream(browser: WebSocket):
-    """Relay Yahoo live-price updates for both instruments to the chart."""
+    """Relay direct venue trades from Binance and XT to the live chart."""
     origin = browser.headers.get("origin", "").rstrip("/")
     if origin and origin not in ORIGINS:
         await browser.close(code=1008, reason="Origin not allowed")
         return
-
     await browser.accept()
-    upstream = yf.AsyncWebSocket(verbose=False)
-    try:
-        await upstream.subscribe(list(SYMBOLS))
-        await browser.send_json({"type": "ready", "symbols": list(SYMBOLS),
-                                 "source": "yfinance Yahoo price stream"})
+    send_lock = asyncio.Lock()
 
-        async def forward(message: dict[str, Any]):
-            symbol = str(message.get("id") or "").upper()
-            try:
-                price = float(message.get("price"))
-            except (TypeError, ValueError):
-                return
-            if symbol not in SYMBOLS or not math.isfinite(price) or price <= 0:
-                return
-            raw_time = message.get("time")
-            try:
-                stamp = int(raw_time)
-                if stamp > 10_000_000_000:
-                    stamp //= 1000
-            except (TypeError, ValueError):
-                stamp = int(time.time())
-            bid, ask = message.get("bid"), message.get("ask")
-            spread = None
-            try:
-                bid, ask = float(bid), float(ask)
-                if 0 < bid <= ask:
-                    spread = ask - bid
-            except (TypeError, ValueError):
-                pass
-            try:
-                await browser.send_json({
-                    "type": "tick", "symbol": symbol, "price": price,
-                    "time": stamp, "received_at": int(time.time()),
-                    "currency": message.get("currency", "USD"),
-                    "exchange": message.get("exchange"),
-                    "volume": message.get("last_size"), "spread": spread,
-                    "spread_source": "websocket bid/ask" if spread is not None else None,
-                })
-            except (RuntimeError, WebSocketDisconnect):
-                raise
+    async def send(payload: dict[str, Any]):
+        async with send_lock:
+            await browser.send_json(payload)
 
-        listen_task = asyncio.create_task(upstream.listen(forward))
+    async def relay(symbol: str, price: Any, timestamp: Any, volume: Any, venue_name: str):
         try:
-            while True:
-                message = await browser.receive_json()
-                if message.get("type") == "ping":
-                    await browser.send_json({"type": "pong", "time": int(time.time())})
-        finally:
-            listen_task.cancel()
+            value = float(price)
+            stamp = int(timestamp)
+            if stamp > 10_000_000_000:
+                stamp //= 1000
+            qty = float(volume or 0)
+        except (TypeError, ValueError):
+            return
+        if symbol not in SYMBOLS or not math.isfinite(value) or value <= 0:
+            return
+        await send({"type": "tick", "symbol": symbol, "price": value, "time": stamp, "received_at": int(time.time()), "currency": "USDT", "exchange": venue_name, "volume": qty, "spread": None, "spread_source": None})
+
+    async def binance_stream():
+        uri = "wss://stream.binance.com:9443/ws/xautusdt@trade"
+        delay = 1
+        while True:
             try:
-                await listen_task
-            except (asyncio.CancelledError, WebSocketDisconnect):
-                pass
+                async with websockets.connect(uri, open_timeout=18, ping_interval=20, ping_timeout=20, max_size=1_000_000) as upstream:
+                    delay = 1
+                    await send({"type": "source", "source": "Binance Spot", "status": "connected"})
+                    async for raw in upstream:
+                        message = json.loads(raw)
+                        if message.get("e") == "trade":
+                            await relay("XAUT-USD", message.get("p"), message.get("T"), message.get("q"), "Binance Spot")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                LOG.warning("Binance XAUT stream reconnecting: %s", exc)
+                try:
+                    await send({"type": "source", "source": "Binance Spot", "status": "reconnecting"})
+                except (RuntimeError, WebSocketDisconnect):
+                    return
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 30)
+
+    async def xt_stream():
+        uri = "wss://stream.xt.com/public"
+        delay = 1
+        while True:
+            try:
+                async with websockets.connect(uri, open_timeout=18, ping_interval=None, compression="deflate", max_size=1_000_000) as upstream:
+                    await upstream.send(json.dumps({"method": "subscribe", "params": ["trade@xagx_usdt"], "id": "analyzer-xagx"}))
+                    delay = 1
+                    while True:
+                        try:
+                            raw = await asyncio.wait_for(upstream.recv(), timeout=20)
+                        except asyncio.TimeoutError:
+                            await upstream.send("ping")
+                            continue
+                        if raw == "ping":
+                            await upstream.send("pong")
+                            continue
+                        try:
+                            message = json.loads(raw)
+                        except (TypeError, ValueError):
+                            continue
+                        if message.get("id") == "analyzer-xagx":
+                            if message.get("code") == 0:
+                                await send({"type": "source", "source": "XT Spot", "status": "connected"})
+                            else:
+                                raise RuntimeError("XT rejected the XAGX trade subscription")
+                        data = message.get("data") or {}
+                        if message.get("topic") == "trade" and data.get("s") == "xagx_usdt":
+                            await relay("XAGX-USD", data.get("p"), data.get("t"), data.get("q"), "XT Spot")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                LOG.warning("XT XAGX stream reconnecting: %s", exc)
+                try:
+                    await send({"type": "source", "source": "XT Spot", "status": "reconnecting"})
+                except (RuntimeError, WebSocketDisconnect):
+                    return
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 30)
+
+    await send({"type": "ready", "symbols": list(SYMBOLS), "source": "Binance Spot XAUT/USDT + XT Spot XAGX/USDT"})
+    tasks = [asyncio.create_task(binance_stream()), asyncio.create_task(xt_stream())]
+    try:
+        while True:
+            message = await browser.receive_json()
+            if message.get("type") == "ping":
+                await send({"type": "pong", "time": int(time.time())})
     except WebSocketDisconnect:
         pass
-    except Exception as exc:
-        LOG.exception("Yahoo live stream failed")
-        try:
-            await browser.send_json({"type": "error", "message": f"Yahoo live stream unavailable: {str(exc)[:180]}"})
-        except Exception:
-            pass
     finally:
-        try:
-            await upstream.close()
-        except Exception:
-            pass
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
